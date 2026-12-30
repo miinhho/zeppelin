@@ -27,6 +27,8 @@ if /I "%~1"=="-d" (
     set INTERPRETER_ID=%~n2
 )
 if /I "%~1"=="-p" set PORT=%~2
+if /I "%~1"=="-i" set "INTP_REGISTRATION_ID=%~2"
+if /I "%~1"=="-r" set "INTP_PORT=%~2"
 if /I "%~1"=="-c" set CALLBACK_HOST=%~2
 if /I "%~1"=="-l" set LOCAL_INTERPRETER_REPO=%~2
 shift
@@ -34,6 +36,8 @@ goto loop
 :cont
 
 if "%PORT%"=="" goto usage
+if "%INTP_REGISTRATION_ID%"=="" goto usage
+if not defined INTP_PORT set INTP_PORT=:
 if "%INTERPRETER_DIR%"=="" goto usage
 
 call "%bin%\common.cmd"
@@ -48,10 +52,12 @@ if exist "%ZEPPELIN_HOME%\zeppelin-interpreter\target\test-classes" (
 )
 if exist "%ZEPPELIN_HOME%\zeppelin-server\target\test-classes" (
     set ZEPPELIN_CLASSPATH=%ZEPPELIN_CLASSPATH%;"%ZEPPELIN_HOME%\zeppelin-server\target\test-classes"
+    call "%bin%\functions.cmd" ADDJARINDIR "%ZEPPELIN_HOME%\zeppelin-server\target\test-classes"
 )
 
 call "%bin%\functions.cmd" ADDJARINDIR "%ZEPPELIN_HOME%\zeppelin-interpreter\target\lib"
 call "%bin%\functions.cmd" ADDJARINDIR "%ZEPPELIN_HOME%\lib\interpreter"
+call "%bin%\functions.cmd" ADDJARINDIR "%ZEPPELIN_HOME%\interpreter"
 call "%bin%\functions.cmd" ADDJARINDIR "%INTERPRETER_DIR%"
 
 set HOSTNAME=%COMPUTERNAME%
@@ -128,14 +134,14 @@ if not defined ZEPPELIN_CLASSPATH_OVERRIDES (
 if defined SPARK_SUBMIT (
     set JAVA_INTP_OPTS=%JAVA_INTP_OPTS% -Dzeppelin.log.file='%ZEPPELIN_LOGFILE%'
 
-    "%SPARK_SUBMIT%" --class %ZEPPELIN_SERVER% --jars %CLASSPATH% --driver-java-options "!JAVA_INTP_OPTS!" %SPARK_SUBMIT_OPTIONS% "%SPARK_APP_JAR%" "%CALLBACK_HOST%" %PORT%
+    "%SPARK_SUBMIT%" --class %ZEPPELIN_SERVER% --jars %CLASSPATH% --driver-java-options "!JAVA_INTP_OPTS!" %SPARK_SUBMIT_OPTIONS% "%SPARK_APP_JAR%" "%CALLBACK_HOST%" %PORT% "%INTP_REGISTRATION_ID%" "%INTP_PORT%"
 ) else (
     set JAVA_INTP_OPTS=%JAVA_INTP_OPTS% -Dzeppelin.log.file="%ZEPPELIN_LOGFILE%"
 
-    "%ZEPPELIN_RUNNER%" !JAVA_INTP_OPTS! %ZEPPELIN_INTP_MEM% -cp '%ZEPPELIN_CLASSPATH_OVERRIDES%;%CLASSPATH%' %ZEPPELIN_SERVER% "%CALLBACK_HOST%" %PORT%
+    "%ZEPPELIN_RUNNER%" !JAVA_INTP_OPTS! %ZEPPELIN_INTP_MEM% -cp %CLASSPATH% %ZEPPELIN_SERVER% "%CALLBACK_HOST%" %PORT% "%INTP_REGISTRATION_ID%" "%INTP_PORT%"
 )
 
 exit /b
 
 :usage
-echo Usage: %~n0 -p ^<port^> -d ^<interpreter dir to load^> -l ^<local interpreter repo dir to load^>
+echo Usage: %~n0 -c ^<callback host^> -p ^<port^> -i ^<registration id^> -r ^<intp_port^> -d ^<interpreter dir to load^> -l ^<local interpreter repo dir to load^>

@@ -88,7 +88,7 @@ public class SingleRowStreamSqlJob extends AbstractStreamSqlJob {
       context.out.flush();
       // should checkpoint the html output, otherwise frontend won't display the output
       // after recovering.
-      context.getIntpEventClient().checkpointOutput(context.getNoteId(), context.getParagraphId());
+      context.getIntpEventClient().checkpointOutput(context.getExecutionIdentity());
       isFirstRefresh = false;
     }
 

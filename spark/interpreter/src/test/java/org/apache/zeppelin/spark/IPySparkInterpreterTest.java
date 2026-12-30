@@ -129,7 +129,7 @@ public class IPySparkInterpreterTest extends IPythonInterpreterTest {
     List<InterpreterResultMessage> interpreterResultMessages = context.out.toInterpreterResultMessage();
     assertEquals("45", interpreterResultMessages.get(0).getData().trim());
     // spark job url is sent
-    verify(mockIntpEventClient).onParaInfosReceived(any(Map.class));
+    verify(mockIntpEventClient).onParaInfosReceived(any(), any(Map.class));
 
     // spark sql
     context = createInterpreterContext(mockIntpEventClient);

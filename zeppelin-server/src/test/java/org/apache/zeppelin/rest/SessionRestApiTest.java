@@ -23,6 +23,8 @@ import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.util.EntityUtils;
 import org.apache.zeppelin.MiniZeppelinServer;
 import org.apache.zeppelin.common.SessionInfo;
+import org.apache.zeppelin.interpreter.ExecutionContext;
+import org.apache.zeppelin.notebook.Notebook;
 import org.apache.zeppelin.server.JsonResponse;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -30,6 +32,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import java.io.IOException;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
@@ -66,7 +70,9 @@ class SessionRestApiTest extends AbstractTestRestApi {
 
   @Test
   void testStartAndStopSession() throws IOException {
-    String interpreter = "testInterpreter";
+    var manager = zepServer.getService(Notebook.class).getInterpreterSettingManager();
+    var setting = manager.getDefaultInterpreterSetting();
+    String interpreter = setting.getName();
     try (CloseableHttpResponse post = httpPost("/session?interpreter=" + interpreter, "")) {
       assertEquals(Status.OK.getStatusCode(), post.getStatusLine().getStatusCode());
       Type collectionType = new TypeToken<JsonResponse<SessionInfo>>() {
@@ -75,8 +81,14 @@ class SessionRestApiTest extends AbstractTestRestApi {
         .fromJson(EntityUtils.toString(post.getEntity(), StandardCharsets.UTF_8), collectionType);
       SessionInfo info = resp.getBody();
 
+      var context = new ExecutionContext("anonymous", info.getNoteId(), interpreter);
+      var shared = setting.getDefaultInterpreter(context);
+      context.setInterpreterGroupId(info.getSessionId());
+      var dedicated = setting.getDefaultInterpreter(context);
+      assertSame(dedicated.getInterpreterGroup(), manager.getInterpreterGroupById(info.getSessionId()));
+
       // Get by interpreter name
-      try (CloseableHttpResponse get = httpGet("/session?interpreter" + interpreter)) {
+      try (CloseableHttpResponse get = httpGet("/session?interpreter=" + interpreter)) {
         assertEquals(Status.OK.getStatusCode(), get.getStatusLine().getStatusCode());
       }
 
@@ -88,6 +100,13 @@ class SessionRestApiTest extends AbstractTestRestApi {
       // Delete session
       try (CloseableHttpResponse delete = httpDelete("/session/" + info.getSessionId())) {
         assertEquals(Status.OK.getStatusCode(), delete.getStatusLine().getStatusCode());
+      }
+      assertNull(manager.getInterpreterGroupById(info.getSessionId()));
+      assertEquals(0, dedicated.getInterpreterGroup().getSessionNum());
+      context.setInterpreterGroupId(null);
+      assertSame(shared, setting.getDefaultInterpreter(context));
+      try (CloseableHttpResponse note = httpGet("/notebook/" + info.getNoteId())) {
+        assertEquals(Status.NOT_FOUND.getStatusCode(), note.getStatusLine().getStatusCode());
       }
     }
 

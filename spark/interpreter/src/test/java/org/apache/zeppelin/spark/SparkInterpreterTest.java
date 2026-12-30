@@ -173,7 +173,7 @@ class SparkInterpreterTest {
     assertEquals(InterpreterResult.Code.SUCCESS, result.code());
     assertTrue(output.contains("45"));
     ArgumentCaptor<Map> captorEvent = ArgumentCaptor.forClass(Map.class);
-    verify(mockRemoteEventClient).onParaInfosReceived(captorEvent.capture());
+    verify(mockRemoteEventClient).onParaInfosReceived(any(), captorEvent.capture());
     assertEquals("pid_1", captorEvent.getValue().get("paraId"));
 
     reset(mockRemoteEventClient);
@@ -183,12 +183,12 @@ class SparkInterpreterTest {
     assertEquals(InterpreterResult.Code.SUCCESS, result.code());
     assertTrue(output.contains("45"));
     captorEvent = ArgumentCaptor.forClass(Map.class);
-    verify(mockRemoteEventClient).onParaInfosReceived(captorEvent.capture());
+    verify(mockRemoteEventClient).onParaInfosReceived(any(), captorEvent.capture());
     assertEquals("pid_2", captorEvent.getValue().get("paraId"));
 
     // spark job url is sent
     ArgumentCaptor<Map> onParaInfosReceivedArg = ArgumentCaptor.forClass(Map.class);
-    verify(mockRemoteEventClient).onParaInfosReceived(onParaInfosReceivedArg.capture());
+    verify(mockRemoteEventClient).onParaInfosReceived(any(), onParaInfosReceivedArg.capture());
     assertTrue(((String) onParaInfosReceivedArg.getValue().get("jobUrl")).startsWith("fake_spark_weburl/"
             + interpreter.getJavaSparkContext().sc().applicationId()));
 
@@ -516,7 +516,7 @@ class SparkInterpreterTest {
     assertEquals(InterpreterResult.Code.SUCCESS, result.code());
 
     // spark job url is not sent
-    verify(mockRemoteEventClient, never()).onParaInfosReceived(any(Map.class));
+    verify(mockRemoteEventClient, never()).onParaInfosReceived(any(), any(Map.class));
   }
 
   // zeppelin.spark.ui.hidden: true
@@ -541,7 +541,7 @@ class SparkInterpreterTest {
     assertEquals(InterpreterResult.Code.SUCCESS, result.code());
 
     // spark job url is not sent
-    verify(mockRemoteEventClient, never()).onParaInfosReceived(any(Map.class));
+    verify(mockRemoteEventClient, never()).onParaInfosReceived(any(), any(Map.class));
   }
 
   @Test

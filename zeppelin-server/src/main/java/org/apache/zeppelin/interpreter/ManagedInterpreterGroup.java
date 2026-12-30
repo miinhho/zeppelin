@@ -20,6 +20,8 @@ package org.apache.zeppelin.interpreter;
 
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.lifecycle.IdleInterpreterReclaimer;
+import org.apache.zeppelin.interpreter.remote.RemoteInterpreter;
+import org.apache.zeppelin.scheduler.RemoteScheduler;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcess;
 import org.apache.zeppelin.scheduler.Job;
 import org.apache.zeppelin.scheduler.Scheduler;
@@ -29,6 +31,12 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.Collection;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.List;
 import java.util.Properties;
 import java.util.stream.Collectors;
@@ -41,8 +49,16 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
   private static final Logger LOGGER = LoggerFactory.getLogger(ManagedInterpreterGroup.class);
 
   private InterpreterSetting interpreterSetting;
+  private final String owningNoteId;
   private volatile RemoteInterpreterProcess remoteInterpreterProcess;
-  private Object interpreterProcessCreationLock = new Object();
+  private volatile InterpreterProcessRegistry.Attachment attachment;
+  private final Object interpreterProcessCreationLock = new Object();
+  private final Map<String, Scheduler> remoteSchedulers = new HashMap<>();
+  private final Map<ConfInterpreter, Scheduler> configSchedulers = new java.util.IdentityHashMap<>();
+  private final Set<String> closingSessions = new HashSet<>();
+  private final Map<String, String> sessionNotes = new HashMap<>();
+  private volatile boolean detached;
+  private volatile boolean closing;
   private final ZeppelinConfiguration zConf;
   private volatile long lastUsedTimeInMillis = System.currentTimeMillis();
   private volatile boolean launchingInterpreterProcess;
@@ -54,9 +70,19 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
    */
   ManagedInterpreterGroup(String id, InterpreterSetting interpreterSetting,
       ZeppelinConfiguration zConf) {
+    this(id, interpreterSetting, zConf, null);
+  }
+
+  ManagedInterpreterGroup(String id, InterpreterSetting interpreterSetting,
+      ZeppelinConfiguration zConf, String owningNoteId) {
     super(id);
     this.zConf = zConf;
     this.interpreterSetting = interpreterSetting;
+    this.owningNoteId = owningNoteId;
+  }
+
+  boolean isOwnedByNote(String noteId) {
+    return noteId.equals(owningNoteId);
   }
 
   public InterpreterSetting getInterpreterSetting() {
@@ -68,17 +94,53 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
       throws IOException {
     synchronized (interpreterProcessCreationLock) {
       try {
+        if (detached || closing) {
+          throw new IOException("Interpreter group is closed: " + id);
+        }
         if (remoteInterpreterProcess == null) {
           LOGGER.info("Create InterpreterProcess for InterpreterGroup: {}", getId());
           launchingInterpreterProcess = true;
-          remoteInterpreterProcess = interpreterSetting.createInterpreterProcess(id, userName,
-                  properties);
-          remoteInterpreterProcess.start(userName);
-          remoteInterpreterProcess.init(zConf,
-                  IdleInterpreterReclaimer.processConfigurationOverrides(zConf,
-                          interpreterSetting));
-          getInterpreterSetting().getRecoveryStorage()
-                  .onInterpreterClientStart(remoteInterpreterProcess);
+          InterpreterProcessRegistry registry = interpreterSetting.getProcessRegistry();
+          RemoteInterpreterProcess process = interpreterSetting.createInterpreterProcess(
+              id, userName, properties);
+          remoteInterpreterProcess = process;
+          try {
+            attachment = registry.starting(this, process);
+            if (detached || closing) {
+              throw new IOException("Interpreter group closed before launch: " + id);
+            }
+            process.start(userName);
+            if (detached || closing) {
+              throw new IOException("Interpreter group closed during launch: " + id);
+            }
+            attachment.running();
+            for (var execution : process.recoveredExecutions()) {
+              attachment.restore(execution);
+            }
+            process.activateRecovery();
+            process.init(zConf,
+                IdleInterpreterReclaimer.processConfigurationOverrides(zConf, interpreterSetting));
+            if (detached || closing) {
+              throw new IOException("Interpreter group closed during initialization: " + id);
+            }
+            interpreterSetting.getRecoveryStorage().onInterpreterClientStart(process);
+          } catch (IOException | RuntimeException e) {
+            remoteInterpreterProcess = null;
+            InterpreterProcessRegistry.Attachment failed = attachment;
+            attachment = null;
+            if (failed != null) {
+              failed.failed();
+              registry.retire(failed);
+              try {
+                process.stop();
+              } catch (RuntimeException cleanup) {
+                e.addSuppressed(cleanup);
+              } finally {
+                failed.stopped();
+              }
+            }
+            throw e;
+          }
         }
         return remoteInterpreterProcess;
       } finally {
@@ -115,6 +177,24 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
     return lastUsedTimeInMillis;
   }
 
+  public synchronized String beginExecution(RemoteInterpreter interpreter, InterpreterContext context) {
+    String sessionId = interpreter.getSessionId();
+    requireMember(sessionId, interpreter);
+    String noteId = context.getNoteId();
+    String paragraphId = context.getParagraphId();
+    String owner = context.getAuthenticationInfo() == null ? null : context.getAuthenticationInfo().getUser();
+    if (Boolean.parseBoolean(context.getStringLocalProperty("isRecover", "false"))) {
+      return attachment.claimRecovery(sessionId, interpreter.getClassName(), context, owner);
+    }
+    return attachment.beginExecution(sessionId, noteId, paragraphId, owner,
+        context.isPersonalized(), null).getExecutionId();
+  }
+
+  public String currentExecutionId(String sessionId, InterpreterContext context) {
+    InterpreterProcessRegistry.Attachment current = attachment;
+    return current == null ? null : current.currentId(sessionId, context);
+  }
+
   public RemoteInterpreterProcess getInterpreterProcess() {
     return remoteInterpreterProcess;
   }
@@ -129,47 +209,160 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
    */
   @Override
   public void close() {
-    LOGGER.info("Close InterpreterGroup: {}", id);
-    for (String sessionId : sessions.keySet()) {
+    closeProcess(null);
+  }
+
+  void closeProcess(RemoteInterpreterProcess expected) {
+    List<String> snapshot;
+    synchronized (this) {
+      if (closing || detached || (expected != null && remoteInterpreterProcess != expected)) {
+        return;
+      }
+      closing = true;
+      snapshot = new ArrayList<>(sessions.keySet());
+    }
+    for (String sessionId : snapshot) {
       close(sessionId);
+    }
+    detachIfEmpty(null);
+  }
+
+  public synchronized Scheduler getOrCreateScheduler(RemoteInterpreter interpreter) {
+    String sessionId = interpreter.getSessionId();
+    requireMember(sessionId, interpreter);
+    return remoteSchedulers.computeIfAbsent(sessionId, key ->
+        SchedulerFactory.singleton().createOrGetScheduler(
+            new RemoteScheduler("RemoteInterpreter-" + id + "-" + key + "-" + UUID.randomUUID(),
+                interpreter)));
+  }
+
+  public synchronized Scheduler getOrCreateConfigScheduler(ConfInterpreter interpreter) {
+    requireMember(interpreter.sessionId, interpreter);
+    return configSchedulers.computeIfAbsent(interpreter, key ->
+        SchedulerFactory.singleton().createOrGetFIFOScheduler(
+            key.getClassName() + "-" + UUID.randomUUID()));
+  }
+
+  private void requireMember(String sessionId, Interpreter interpreter) {
+    List<Interpreter> members = sessions.get(sessionId);
+    if (members == null || !members.contains(interpreter)) {
+      throw new IllegalStateException("Interpreter session is closed: " + sessionId);
     }
   }
 
-  /**
-   * Close all interpreter instances in this session
-   * @param sessionId
-   */
   public void close(String sessionId) {
-    LOGGER.info("Close Session: {} for interpreter setting: {}",
-        sessionId, interpreterSetting.getName());
+    closeSession(sessionId, null);
+  }
 
-    Collection<Interpreter> interpreters = sessions.remove(sessionId);
-    close(interpreters);
-
-    //TODO(zjffdu) whether close InterpreterGroup if there's no session left in Zeppelin Server
+  void closeSessionsOwnedBy(String noteId) {
+    List<Interpreter> owners = new ArrayList<>();
     synchronized (this) {
-      if (sessions.isEmpty() && interpreterSetting != null) {
-        LOGGER.info("Remove this InterpreterGroup: {} as all the sessions are closed", id);
-        interpreterSetting.removeInterpreterGroup(id);
-        if (remoteInterpreterProcess != null) {
-          LOGGER.info("Kill RemoteInterpreterProcess");
-          remoteInterpreterProcess.stop();
-          try {
-            interpreterSetting.getRecoveryStorage()
-                .onInterpreterClientStop(remoteInterpreterProcess);
-          } catch (IOException e) {
-            LOGGER.error("Fail to store recovery data", e);
+      sessionNotes.forEach((sessionId, owner) -> {
+        if (noteId.equals(owner)) {
+          owners.add(sessions.get(sessionId).get(0));
+        }
+      });
+    }
+    owners.forEach(this::closeBoundSession);
+  }
+
+  void closeBoundSession(Interpreter member) {
+    if (member instanceof RemoteInterpreter) {
+      closeSession(((RemoteInterpreter) member).getSessionId(), member);
+    } else if (member instanceof ConfInterpreter) {
+      closeSession(((ConfInterpreter) member).sessionId, member);
+    }
+  }
+
+  private void closeSession(String sessionId, Interpreter expected) {
+    List<Interpreter> members;
+    Map<Scheduler, Interpreter> acquired = new HashMap<>();
+    synchronized (this) {
+      if (expected != null && (!sessions.containsKey(sessionId)
+          || !sessions.get(sessionId).contains(expected))) {
+        return;
+      }
+      members = sessions.remove(sessionId);
+      sessionNotes.remove(sessionId);
+      if (members != null) {
+        closingSessions.add(sessionId);
+        for (Interpreter member : members) {
+          Scheduler scheduler = member instanceof ConfInterpreter
+              ? configSchedulers.remove(member) : remoteSchedulers.remove(sessionId);
+          if (scheduler != null) {
+            acquired.put(scheduler, member);
           }
-          remoteInterpreterProcess = null;
+        }
+      }
+    }
+    if (members != null) {
+      try {
+        acquired.forEach(this::cancelJobs);
+        close(members);
+        InterpreterProcessRegistry.Attachment current = attachment;
+        if (current != null) {
+          current.forgetSession(sessionId);
+        }
+      } finally {
+        try {
+          for (Scheduler scheduler : acquired.keySet()) {
+            SchedulerFactory.singleton().removeScheduler(scheduler.getName());
+          }
+        } finally {
+          detachIfEmpty(sessionId);
+        }
+      }
+    } else {
+      detachIfEmpty(null);
+    }
+  }
+
+  private void detachIfEmpty(String finishedSession) {
+    synchronized (this) {
+      // Publish session completion and the last-session detach as one transition.
+      if (finishedSession != null) {
+        closingSessions.remove(finishedSession);
+      }
+      if (detached || !sessions.isEmpty() || !closingSessions.isEmpty()) {
+        if (finishedSession != null) {
+          notifyAll();
+        }
+        return;
+      }
+      detached = true;
+    }
+    // A launching child must not become a new callback owner while detach waits for start().
+    InterpreterProcessRegistry.Attachment pending = attachment;
+    if (pending != null) {
+      interpreterSetting.getProcessRegistry().retire(pending);
+    }
+    RemoteInterpreterProcess process;
+    InterpreterProcessRegistry.Attachment retired;
+    synchronized (interpreterProcessCreationLock) {
+      process = remoteInterpreterProcess;
+      retired = attachment;
+      if (retired != null && retired != pending) {
+        interpreterSetting.getProcessRegistry().retire(retired);
+      }
+      attachment = null;
+      remoteInterpreterProcess = null;
+    }
+    interpreterSetting.removeInterpreterGroup(this);
+    if (process != null) {
+      try {
+        process.stop();
+      } finally {
+        retired.stopped();
+        try {
+          interpreterSetting.getRecoveryStorage().onInterpreterClientStop(process);
+        } catch (IOException e) {
+          LOGGER.error("Fail to store recovery data", e);
         }
       }
     }
   }
 
   private void close(Collection<Interpreter> interpreters) {
-    if (interpreters == null) {
-      return;
-    }
     List<Thread> closeThreads = interpreters.stream()
             .map(interpreter -> new Thread(() ->
                     closeInterpreter(interpreter),
@@ -190,33 +383,43 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
     }
   }
 
-  private void closeInterpreter(Interpreter interpreter) {
-    Scheduler scheduler = interpreter.getScheduler();
-    try {
-      if (Boolean.parseBoolean(
-              interpreter.getProperty("zeppelin.interpreter.close.cancel_job", "true"))) {
-        for (final Job<?> job : scheduler.getAllJobs()) {
-          if (!job.isTerminated()) {
-            job.abort();
-            job.setStatus(Job.Status.ABORT);
-            LOGGER.info("Job {} aborted ", job.getJobName());
-          }
+  private void cancelJobs(Scheduler scheduler, Interpreter interpreter) {
+    if (!Boolean.parseBoolean(interpreter.getProperty("zeppelin.interpreter.close.cancel_job", "true"))) {
+      return;
+    }
+    for (Job<?> job : scheduler.getAllJobs()) {
+      if (!job.isTerminated()) {
+        try {
+          job.abort();
+          job.setStatus(Job.Status.ABORT);
+        } catch (RuntimeException e) {
+          LOGGER.warn("Failed to cancel job {} during session close", job.getId(), e);
         }
-      } else {
-        LOGGER.info("Keep job running while closing interpreter: {}", interpreter.getClassName());
       }
+    }
+  }
 
+  private void closeInterpreter(Interpreter interpreter) {
+    try {
       LOGGER.info("Trying to close interpreter {}", interpreter.getClassName());
       interpreter.close();
     } catch (InterpreterException e) {
       LOGGER.warn("Fail to close interpreter {}", interpreter.getClassName(), e);
-    } finally {
-      //TODO(zjffdu) move the close of schedule to Interpreter
-      SchedulerFactory.singleton().removeScheduler(scheduler.getName());
     }
   }
 
-  public synchronized List<Interpreter> getOrCreateSession(String user, String sessionId) {
+  synchronized boolean isSessionClosing(String sessionId) {
+    return closing || detached || closingSessions.contains(sessionId);
+  }
+
+  public List<Interpreter> getOrCreateSession(String user, String sessionId) {
+    return getOrCreateSession(user, sessionId, null);
+  }
+
+  synchronized List<Interpreter> getOrCreateSession(String user, String sessionId, String noteId) {
+    if (isSessionClosing(sessionId)) {
+      throw new IllegalStateException("Interpreter session is closing: " + sessionId);
+    }
     if (sessions.containsKey(sessionId)) {
       return sessions.get(sessionId);
     } else {
@@ -226,6 +429,9 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
       }
       LOGGER.info("Create Session: {} in InterpreterGroup: {} for user: {}", sessionId, id, user);
       sessions.put(sessionId, interpreters);
+      if (noteId != null) {
+        sessionNotes.put(sessionId, noteId);
+      }
       return interpreters;
     }
   }

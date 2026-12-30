@@ -43,6 +43,7 @@ import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.conf.ZeppelinConfiguration.ConfVars;
 import org.apache.zeppelin.dep.Dependency;
 import org.apache.zeppelin.dep.DependencyResolver;
+import org.apache.zeppelin.display.AngularObject;
 import org.apache.zeppelin.display.AngularObjectRegistry;
 import org.apache.zeppelin.display.AngularObjectRegistryListener;
 import org.apache.zeppelin.interpreter.Interpreter.RegisteredInterpreter;
@@ -720,13 +721,6 @@ public class InterpreterSettingManager implements NoteEventListener {
     return statuses;
   }
 
-  // TODO(zjffdu) Current approach is not optimized. we have to iterate all interpreter settings.
-  public void removeInterpreterGroup(String intpGroupId) {
-    for (InterpreterSetting interpreterSetting : interpreterSettings.values()) {
-      interpreterSetting.removeInterpreterGroup(intpGroupId);
-    }
-  }
-
   //TODO(zjffdu) move Resource related api to ResourceManager
   public ResourceSet getAllResources() {
     return getAllResourcesExcept(null);
@@ -1174,50 +1168,37 @@ public class InterpreterSettingManager implements NoteEventListener {
 
   @Override
   public void onNoteRemove(Note note, AuthenticationInfo subject) {
-    // stop all associated interpreters
-    if (note.getParagraphs() != null) {
-      for (Paragraph paragraph : note.getParagraphs()) {
-        try {
-          Interpreter interpreter = paragraph.getInterpreter();
-          if (interpreter != null) {
-            InterpreterSetting interpreterSetting =
-                    ((ManagedInterpreterGroup) interpreter.getInterpreterGroup()).getInterpreterSetting();
-            ExecutionContext executionContext = note.getExecutionContext();
-            executionContext.setUser(subject.getUser());
-            restart(interpreterSetting.getId(), executionContext);
-          }
-        } catch (InterpreterNotFoundException e) {
+    String noteId = note.getId();
+    interpreterEventServer.getProcessRegistry().forgetNote(noteId);
 
-        } catch (InterpreterException e) {
-          LOGGER.warn("Fail to stop interpreter setting", e);
-        }
-      }
-    }
-
-    // remove from all interpreter instance's angular object registry
-    for (InterpreterSetting settings : interpreterSettings.values()) {
-      InterpreterGroup interpreterGroup = settings.getInterpreterGroup(note.getExecutionContext());
-      if (interpreterGroup != null) {
-        AngularObjectRegistry registry = interpreterGroup.getAngularObjectRegistry();
-        if (registry instanceof RemoteAngularObjectRegistry) {
-          // remove paragraph scope object
-          for (Paragraph p : note.getParagraphs()) {
-            ((RemoteAngularObjectRegistry) registry).removeAllAndNotifyRemoteProcess(note.getId(), p.getId());
-          }
-          // remove note scope object
-          ((RemoteAngularObjectRegistry) registry).removeAllAndNotifyRemoteProcess(note.getId(), null);
+    // A note may have run under several users or lost its transient bindings on reload.
+    for (ManagedInterpreterGroup group : getAllInterpreterGroup()) {
+      try {
+        if (group.isOwnedByNote(noteId)) {
+          group.close();
         } else {
-          // remove paragraph scope object
-          for (Paragraph p : note.getParagraphs()) {
-            registry.removeAll(note.getId(), p.getId());
-          }
-          // remove note scope object
-          registry.removeAll(note.getId(), null);
+          group.closeSessionsOwnedBy(noteId);
+          removeNoteObjects(group.getAngularObjectRegistry(), noteId);
         }
+      } catch (RuntimeException e) {
+        LOGGER.warn("Failed to clean up note {} in group {}", noteId, group.getId(), e);
       }
     }
+    removeResourcesBelongsToNote(noteId);
+  }
 
-    removeResourcesBelongsToNote(note.getId());
+  private void removeNoteObjects(AngularObjectRegistry registry, String noteId) {
+    for (AngularObject object : registry.getAllWithGlobal(noteId)) {
+      if (!noteId.equals(object.getNoteId())) {
+        continue;
+      }
+      if (registry instanceof RemoteAngularObjectRegistry) {
+        ((RemoteAngularObjectRegistry) registry).removeAndNotifyRemoteProcess(
+            object.getName(), noteId, object.getParagraphId());
+      } else {
+        registry.remove(object.getName(), noteId, object.getParagraphId());
+      }
+    }
   }
 
   @Override

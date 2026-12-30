@@ -32,6 +32,7 @@ import org.apache.spark.sql.types.StructType;
 import org.apache.zeppelin.interpreter.InterpreterContext;
 import org.apache.zeppelin.interpreter.ResultMessages;
 import org.apache.zeppelin.interpreter.SingleRowInterpreterResult;
+import org.apache.zeppelin.interpreter.thrift.ExecutionIdentity;
 import org.apache.zeppelin.tabledata.TableDataUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -69,6 +70,8 @@ public class SparkUtils {
     this.properties = properties;
     this.sparkSession = sparkSession;
   }
+
+  public static final String EXECUTION_ID = "zeppelin.execution.id";
 
   public void setupSparkListener(final String master,
                                  final String sparkWebUrl,
@@ -177,16 +180,19 @@ public class SparkUtils {
       }
     }
 
+    // The listener is installed once, but every job belongs to its own execution.
     String jobGroupId = jobProperties.getProperty("spark.jobGroup.id");
+    ExecutionIdentity execution = new ExecutionIdentity(getNoteId(jobGroupId),
+        getParagraphId(jobGroupId), jobProperties.getProperty(EXECUTION_ID));
 
     Map<String, String> infos = new HashMap<>();
     infos.put("jobUrl", jobUrl);
     infos.put("label", "SPARK JOB");
     infos.put("tooltip", "View in Spark web UI");
-    infos.put("noteId", getNoteId(jobGroupId));
-    infos.put("paraId", getParagraphId(jobGroupId));
+    infos.put("noteId", execution.getNoteId());
+    infos.put("paraId", execution.getParagraphId());
     LOGGER.debug("Send spark job url: {}", infos);
-    context.getIntpEventClient().onParaInfosReceived(infos);
+    context.getIntpEventClient().onParaInfosReceived(execution, infos);
   }
 
   public static String getNoteId(String jobGroupId) {

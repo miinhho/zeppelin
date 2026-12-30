@@ -18,7 +18,14 @@
 package org.apache.zeppelin.interpreter;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterEach;
+import org.apache.zeppelin.interpreter.thrift.InterpreterRPCException;
+import org.apache.zeppelin.interpreter.thrift.ProcessIdentity;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
+import org.apache.zeppelin.interpreter.recovery.RecoveryStorage;
+import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcess;
+import org.apache.zeppelin.interpreter.remote.RemoteInterpreterRunningProcess;
+import org.apache.zeppelin.interpreter.thrift.RegisterInfo;
 import org.eclipse.aether.RepositoryException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -31,20 +38,41 @@ import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 
 
 class ManagedInterpreterGroupTest {
 
   private InterpreterSetting interpreterSetting;
   private ZeppelinConfiguration zConf;
+  private RemoteInterpreterEventServer server;
+
+  @AfterEach
+  void stopEvents() {
+    server.stop();
+  }
 
   @BeforeEach
   public void setUp() throws IOException, RepositoryException {
     zConf = ZeppelinConfiguration.load();
+    server = new RemoteInterpreterEventServer(zConf, mock(InterpreterSettingManager.class));
     InterpreterOption interpreterOption = new InterpreterOption();
     interpreterOption.setPerUser(InterpreterOption.SCOPED);
     InterpreterInfo interpreterInfo1 = new InterpreterInfo(EchoInterpreter.class.getName(),
@@ -56,6 +84,7 @@ class ManagedInterpreterGroupTest {
     interpreterInfos.add(interpreterInfo2);
     interpreterSetting = new InterpreterSetting.Builder()
         .setId("id")
+        .setRemoteInterpreterEventServer(server)
         .setName("test")
         .setGroup("test")
         .setInterpreterInfos(interpreterInfos)
@@ -95,6 +124,263 @@ class ManagedInterpreterGroupTest {
     // close InterpreterGroup
     interpreterGroup.close();
     assertEquals(0, interpreterGroup.getSessionNum());
+  }
+
+  @Test
+  void retiredCallbacksCannotRedirectOrCloseReplacement() throws Exception {
+    InterpreterSetting setting = spy(interpreterSetting);
+    setting.setRecoveryStorage(mock(RecoveryStorage.class));
+    ExecutionContext context = new ExecutionContext("user", "note", "test");
+    ManagedInterpreterGroup original = setting.getOrCreateInterpreterGroup(context);
+    RemoteInterpreterProcess old = process(original.getId());
+    RemoteInterpreterProcess current = process(original.getId());
+    doReturn(old, current).when(setting).createInterpreterProcess(any(), any(), any());
+    original.getOrCreateInterpreterProcess("user", new Properties());
+    original.close();
+    assertNull(setting.getInterpreterGroup(context));
+    assertThrows(IllegalStateException.class, () -> original.getOrCreateSession("user", "user"));
+    ManagedInterpreterGroup replacement = setting.getOrCreateInterpreterGroup(context);
+    RegisterInfo request = new RegisterInfo("current", 1234, current.getRegistrationId());
+    doAnswer(call -> {
+      server.registerInterpreterProcess(request);
+      return null;
+    }).when(current).start("user");
+    replacement.getOrCreateInterpreterProcess("user", new Properties());
+    try {
+      server.registerInterpreterProcess(request);
+      assertThrows(InterpreterRPCException.class, () -> server.registerInterpreterProcess(
+          new RegisterInfo("conflicting", 1234, current.getRegistrationId())));
+      assertThrows(InterpreterRPCException.class,
+          () -> server.registerInterpreterProcess(new RegisterInfo("old", 4567, old.getRegistrationId())));
+      verify(current).processStarted(1234, "current");
+      verify(current, never()).processStarted(4567, "old");
+      server.unRegisterInterpreterProcess(old.getRegistrationId());
+      assertSame(replacement, setting.getInterpreterGroup(context));
+      verify(current, never()).stop();
+      server.unRegisterInterpreterProcess(current.getRegistrationId());
+      assertNull(setting.getInterpreterGroup(context));
+      verify(current).stop();
+    } finally {
+      setting.close();
+    }
+  }
+
+  private RemoteInterpreterProcess process(String groupId) {
+    RemoteInterpreterProcess process = spy(new RemoteInterpreterRunningProcess(
+        "test", groupId, 1000, 1, "localhost", 0, "localhost", 0, false));
+    doNothing().when(process).init(any(), any());
+    doNothing().when(process).processStarted(org.mockito.ArgumentMatchers.anyInt(), any());
+    doNothing().when(process).stop();
+    return process;
+  }
+
+  @Test
+  @Timeout(15)
+  void closeWhileLaunchingDoesNotPublishTheProcess() throws Exception {
+    InterpreterSetting setting = spy(interpreterSetting);
+    RecoveryStorage storage = mock(RecoveryStorage.class);
+    setting.setRecoveryStorage(storage);
+    var context = new ExecutionContext("u", "n", "test");
+    var group = setting.getOrCreateInterpreterGroup(context);
+    var process = process(group.getId());
+    doReturn(process).when(setting).createInterpreterProcess(any(), any(), any());
+    CountDownLatch starting = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    doAnswer(call -> {
+      starting.countDown();
+      release.await();
+      return null;
+    }).when(process).start("user");
+    var launch = new java.util.concurrent.FutureTask<>(() ->
+        group.getOrCreateInterpreterProcess("user", new Properties()));
+    new Thread(launch).start();
+    Thread close = new Thread(group::close);
+    try {
+      assertTrue(starting.await(5, TimeUnit.SECONDS));
+      close.start();
+      org.awaitility.Awaitility.await().until(() -> close.getState() == Thread.State.BLOCKED
+          && group.isSessionClosing("user"));
+      assertThrows(InterpreterRPCException.class, () -> server.registerInterpreterProcess(
+          new RegisterInfo("late", 9999, process.getRegistrationId())));
+    } finally {
+      release.countDown();
+      close.join();
+    }
+    assertTrue(assertThrows(java.util.concurrent.ExecutionException.class,
+        launch::get).getCause() instanceof IOException);
+    verify(process).stop();
+    verify(storage, never()).onInterpreterClientStart(any());
+    assertNull(setting.getInterpreterGroup(context));
+  }
+
+  @Test
+  void failedLaunchRetiresCallbackBeforeStoppingAndAllowsFreshLaunch() throws Exception {
+    InterpreterSetting setting = spy(interpreterSetting);
+    setting.setRecoveryStorage(mock(RecoveryStorage.class));
+    var group = setting.getOrCreateInterpreterGroup(new ExecutionContext("user", "note", "test"));
+    RemoteInterpreterProcess failed = process(group.getId());
+    RemoteInterpreterProcess replacement = process(group.getId());
+    doReturn(failed, replacement).when(setting).createInterpreterProcess(any(), any(), any());
+    org.mockito.Mockito.doThrow(new IllegalStateException("start failed")).when(failed).start("user");
+    doAnswer(call -> {
+      assertThrows(InterpreterRPCException.class, () -> server.registerInterpreterProcess(
+          new RegisterInfo("late", 1234, failed.getRegistrationId())));
+      return null;
+    }).when(failed).stop();
+    try {
+      assertThrows(IllegalStateException.class,
+          () -> group.getOrCreateInterpreterProcess("user", new Properties()));
+      verify(failed).stop();
+      assertNull(group.getInterpreterProcess());
+      assertSame(replacement, group.getOrCreateInterpreterProcess("user", new Properties()));
+      assertSame(group, server.getProcessRegistry().require(
+          new ProcessIdentity(group.getId(), replacement.getRegistrationId())));
+    } finally {
+      setting.close();
+    }
+  }
+
+  @Test
+  void recoveryClaimMustMatchUserSessionAndLatestGeneration() {
+    var registry = server.getProcessRegistry();
+    var group = interpreterSetting.getOrCreateInterpreterGroup(new ExecutionContext("u", "n", "test"));
+    var owner = registry.starting(group, process(group.getId()));
+    owner.running();
+    var context = InterpreterContext.builder().setNoteId("n").setParagraphId("p")
+        .setPersonalized(true).setAuthenticationInfo(new org.apache.zeppelin.user.AuthenticationInfo("a"))
+        .build();
+    for (String id : List.of("old", "current")) {
+      owner.restore(new org.apache.zeppelin.interpreter.thrift.RecoveredExecution(
+          "n", "p", id, "session", "echo", "a", true));
+    }
+    assertThrows(IllegalStateException.class, () -> owner.claimRecovery("other", "echo", context, "a"));
+    assertThrows(IllegalStateException.class, () -> owner.claimRecovery("session", "echo", context, "b"));
+    assertThrows(IllegalStateException.class, () -> owner.claimRecovery("session", "sql", context, "a"));
+    assertEquals("current", owner.claimRecovery("session", "echo", context, "a"));
+    assertThrows(IllegalStateException.class, () -> owner.claimRecovery("session", "echo", context, "a"));
+    registry.retire(owner);
+    interpreterSetting.close();
+  }
+
+  @Test
+  void processAndExecutionOwnersAreValidatedIndependently() throws Exception {
+    var registry = server.getProcessRegistry();
+    var group = interpreterSetting.getOrCreateInterpreterGroup(new ExecutionContext("u", "n", "test"));
+    var process = process(group.getId());
+    var owner = registry.starting(group, process);
+    var identity = new ProcessIdentity(group.getId(), process.getRegistrationId());
+    assertThrows(InterpreterRPCException.class, () -> registry.require(identity));
+    owner.running();
+    assertThrows(InterpreterRPCException.class, () -> registry.require(
+        new ProcessIdentity("other", process.getRegistrationId())));
+    var alice = owner.beginExecution("s", "n", "p", "alice", true, null);
+    var handle = registry.requireExecution(identity, alice);
+    var bob = owner.beginExecution("s", "n", "p", "bob", true, null);
+    assertSame(handle, registry.requireExecution(identity, alice));
+    var later = owner.beginExecution("s", "n", "p", "alice", true, null);
+    assertThrows(IllegalStateException.class, handle::requireCurrent);
+    assertThrows(InterpreterRPCException.class, () -> registry.require(identity, alice));
+    assertSame(group, registry.require(identity, bob));
+    assertSame(group, registry.require(identity, later));
+    registry.forgetNote("n");
+    assertThrows(InterpreterRPCException.class, () -> registry.require(identity, later));
+    var afterDelete = owner.beginExecution("s", "new", "p", null);
+    owner.forgetSession("s");
+    assertThrows(InterpreterRPCException.class, () -> registry.require(identity, afterDelete));
+    registry.retire(owner);
+    assertThrows(IllegalStateException.class, owner::running);
+    owner.stopped();
+    assertEquals(InterpreterProcessRegistry.State.STOPPED, owner.state());
+    interpreterSetting.close();
+  }
+
+  @Test
+  void failedJobCancellationDoesNotStrandClosingGroup() throws Exception {
+    InterpreterSetting setting = spy(interpreterSetting);
+    setting.setRecoveryStorage(mock(RecoveryStorage.class));
+    ExecutionContext context = new ExecutionContext("user", "note", "test");
+    ManagedInterpreterGroup group = setting.getOrCreateInterpreterGroup(context);
+    RemoteInterpreterProcess process = process(group.getId());
+    doReturn(process).when(setting).createInterpreterProcess(any(), any(), any());
+    group.getOrCreateInterpreterProcess("user", new Properties());
+    var scheduler = setting.getDefaultInterpreter(context).getScheduler();
+    var job = mock(org.apache.zeppelin.scheduler.Job.class);
+    when(job.getId()).thenReturn("pending");
+    org.mockito.Mockito.doThrow(new IllegalStateException("cancel failed")).when(job).abort();
+    synchronized (job) {
+      scheduler.submit(job);
+      group.close();
+    }
+    verify(job).abort();
+    verify(process).stop();
+    assertNull(setting.getInterpreterGroup(context));
+    assertNotSame(group, setting.getOrCreateInterpreterGroup(context));
+    setting.close();
+  }
+
+  @Test
+  void oldParagraphCannotCloseReopenedScopedSession() {
+    ExecutionContext context = new ExecutionContext("user", "note", "test");
+    ManagedInterpreterGroup group = interpreterSetting.getOrCreateInterpreterGroup(context);
+    group.getOrCreateSession("other", "other");
+    Interpreter old = interpreterSetting.getDefaultInterpreter(context);
+    var previous = old.getScheduler();
+    var config = group.get("user").get(2);
+    var configScheduler = config.getScheduler();
+    group.closeBoundSession(old);
+    Interpreter replacement = interpreterSetting.getDefaultInterpreter(context);
+    group.closeBoundSession(old);
+    assertSame(replacement, interpreterSetting.getDefaultInterpreter(context));
+    assertNotSame(previous, replacement.getScheduler());
+    assertNotSame(configScheduler, group.get("user").get(2).getScheduler());
+    assertThrows(IllegalStateException.class, old::getScheduler);
+    assertThrows(IllegalStateException.class, config::getScheduler);
+    interpreterSetting.close();
+  }
+
+  @Test
+  void replacementSurvivesPreviousProcessShutdown() throws Exception {
+    InterpreterSetting setting = spy(interpreterSetting);
+    setting.setRecoveryStorage(mock(RecoveryStorage.class));
+    ExecutionContext context = new ExecutionContext("user", "note", "test");
+    RemoteInterpreterProcess process = process(setting.getOrCreateInterpreterGroup(context).getId());
+    doReturn(process).when(setting).createInterpreterProcess(any(), any(), any());
+    Interpreter first = setting.getDefaultInterpreter(context);
+    ManagedInterpreterGroup original = (ManagedInterpreterGroup) first.getInterpreterGroup();
+    original.getOrCreateInterpreterProcess("user", new Properties());
+
+    // Reuse the same logical key after detachment but before the old stop returns.
+    AtomicReference<Interpreter> replacement = new AtomicReference<>();
+    doAnswer(call -> {
+      replacement.set(setting.getDefaultInterpreter(context));
+      return null;
+    }).when(process).stop();
+    try {
+      setting.closeInterpreters(context);
+      assertNotSame(first, replacement.get());
+      assertSame(replacement.get(), setting.getDefaultInterpreter(context));
+      original.close("user");
+      assertSame(replacement.get(), setting.getDefaultInterpreter(context));
+    } finally {
+      setting.close();
+    }
+  }
+
+  @Test
+  void closingUnusedSessionDoesNotStopAnotherGroupsSchedulerWithSameLogicalKey() {
+    ExecutionContext context = new ExecutionContext("user", "note", "test");
+    Interpreter active = interpreterSetting.getDefaultInterpreter(context);
+    ManagedInterpreterGroup other = new ManagedInterpreterGroup(
+        active.getInterpreterGroup().getId(), interpreterSetting, zConf);
+    other.getOrCreateSession("user", "user");
+    try {
+      var scheduler = active.getScheduler();
+      other.close();
+      assertSame(scheduler, active.getScheduler());
+      assertSame(active, interpreterSetting.getDefaultInterpreter(context));
+    } finally {
+      interpreterSetting.close();
+    }
   }
 
   @Test

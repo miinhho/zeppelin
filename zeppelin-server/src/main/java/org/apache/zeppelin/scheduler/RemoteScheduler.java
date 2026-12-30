@@ -25,6 +25,7 @@ import org.apache.zeppelin.util.ExecutorUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -49,29 +50,10 @@ public class RemoteScheduler extends AbstractScheduler {
   public RemoteScheduler(String name,
                          RemoteInterpreter remoteInterpreter) {
     super(name);
-    this.executor = createExecutor(name, remoteInterpreter);
     this.remoteInterpreter = remoteInterpreter;
-  }
-
-  /**
-   * Creates the server-side job submission pool. This pool only decides how many jobs can be
-   * submitted to the remote interpreter process concurrently; actual concurrency is still
-   * governed by the remote interpreter's own {@code Scheduler} (Parallel vs FIFO), so this pool
-   * must stay interpreter-neutral.
-   *
-   * <p>"note" execution mode keeps a single-threaded pool because {@link #runJobInScheduler}
-   * blocks until each job fully finishes before submitting the next one, preserving in-note
-   * paragraph ordering. "paragraph" mode uses a bounded fixed pool sized from
-   * {@link ConfVars#ZEPPELIN_INTERPRETER_CONNECTION_POOL_SIZE} so any interpreter whose remote
-   * scheduler is a ParallelScheduler can actually run jobs concurrently.
-   */
-  private static ExecutorService createExecutor(String name, RemoteInterpreter remoteInterpreter) {
-    String executionMode = remoteInterpreter.getProperty(".execution.mode", "paragraph");
-    if (!"paragraph".equals(executionMode)) {
-      return Executors.newSingleThreadExecutor(new NamedThreadFactory("FIFO-" + name));
-    }
-    int poolSize = resolveParagraphPoolSize(remoteInterpreter);
-    return Executors.newFixedThreadPool(poolSize, new NamedThreadFactory("FIFO-" + name));
+    // Bound concurrent submissions. The interpreter's own scheduler decides FIFO vs parallel.
+    this.executor = Executors.newFixedThreadPool(
+        resolveParagraphPoolSize(remoteInterpreter), new NamedThreadFactory("FIFO-" + name));
   }
 
   private static int resolveParagraphPoolSize(RemoteInterpreter remoteInterpreter) {
@@ -91,37 +73,12 @@ public class RemoteScheduler extends AbstractScheduler {
 
   @Override
   public void runJobInScheduler(Job<?> job) {
-    JobRunner jobRunner = new JobRunner(this, job);
+    JobRunner jobRunner = new JobRunner(job);
     executor.execute(jobRunner);
-    String executionMode =
-            remoteInterpreter.getProperty(".execution.mode", "paragraph");
-    if (executionMode.equals("paragraph")) {
-      // wait until it is submitted to the remote
-      while (!jobRunner.isJobSubmittedInRemote() && !Thread.currentThread().isInterrupted()) {
-        try {
-          Thread.sleep(100);
-        } catch (InterruptedException e) {
-          LOGGER.error("Exception in RemoteScheduler while jobRunner.isJobSubmittedInRemote " +
-                  "queue.wait", e);
-          // Restore interrupted state...
-          Thread.currentThread().interrupt();
-        }
-      }
-    } else if (executionMode.equals("note")){
-      // wait until it is finished
-      while (!jobRunner.isJobExecuted() && !Thread.currentThread().isInterrupted()) {
-        try {
-          Thread.sleep(100);
-        } catch (InterruptedException e) {
-          LOGGER.error("Exception in RemoteScheduler while jobRunner.isJobExecuted " +
-                  "queue.wait", e);
-          // Restore interrupted state...
-          Thread.currentThread().interrupt();
-        }
-      }
-    } else {
-      throw new RuntimeException("Invalid job execution.mode: " + executionMode +
-              ", only 'note' and 'paragraph' are valid");
+    try {
+      jobRunner.submitted.await();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
     }
   }
 
@@ -200,35 +157,24 @@ public class RemoteScheduler extends AbstractScheduler {
   }
 
   private class JobRunner implements Runnable, JobListener {
-    private final Logger LOGGER = LoggerFactory.getLogger(JobRunner.class);
-    private final RemoteScheduler scheduler;
     private final Job<?> job;
-    private volatile boolean jobExecuted;
-    private volatile boolean jobSubmittedRemotely;
+    private final CountDownLatch submitted = new CountDownLatch(1);
 
-    public JobRunner(RemoteScheduler scheduler, Job<?> job) {
-      this.scheduler = scheduler;
+    JobRunner(Job<?> job) {
       this.job = job;
-      jobExecuted = false;
-      jobSubmittedRemotely = false;
-    }
-
-    public boolean isJobSubmittedInRemote() {
-      return jobSubmittedRemotely;
-    }
-
-    public boolean isJobExecuted() {
-      return jobExecuted;
     }
 
     @Override
     public void run() {
       JobStatusPoller jobStatusPoller = new JobStatusPoller(job, this, 100);
       jobStatusPoller.start();
-      scheduler.runJob(job);
-      jobExecuted = true;
-      jobSubmittedRemotely = true;
-      jobStatusPoller.shutdown();
+      try {
+        runJob(job);
+      } finally {
+        // A fast job can finish without the poller ever observing RUNNING.
+        submitted.countDown();
+        jobStatusPoller.shutdown();
+      }
       try {
         jobStatusPoller.join();
       } catch (InterruptedException e) {
@@ -245,33 +191,22 @@ public class RemoteScheduler extends AbstractScheduler {
     // Call by JobStatusPoller thread, update status when JobStatusPoller get new status.
     @Override
     public void onStatusChange(Job<?> job, Status before, Status after) {
-      if (!job.equals(this.job)) {
-        LOGGER.error("StatusChange for an unkown job. {} != {}", this.job.getId(), job.getId());
-        return;
-      }
-      if (!jobExecuted) {
-        if (after == Status.FINISHED || after == Status.ABORT
-                || after == Status.ERROR) {
-          // it can be status of last run.
-          // so not updating the remoteStatus
-          return;
-        } else if (after == Status.RUNNING) {
-          jobSubmittedRemotely = true;
-          this.job.setStatus(Status.RUNNING);
+      if (after == Status.RUNNING) {
+        synchronized (job) {
+          if (job.getStatus() == Status.PENDING) {
+            job.setStatus(Status.RUNNING);
+          }
         }
-      } else {
-        jobSubmittedRemotely = true;
-      }
-
-      // only set status when the status fetched from JobStatusPoller is RUNNING,
-      // the status of job itself is still in PENDING.
-      // Because the status from JobStatusPoller may happen after the job is finished.
-      synchronized (this.job) {
-        if (after == Status.RUNNING && this.job.getStatus() == Status.PENDING) {
-          this.job.setStatus(Status.RUNNING);
-        }
+        submitted.countDown();
       }
     }
+  }
+
+  @Override
+  public void stop() {
+    // A worker may close its own session. Never wait for that worker to exit here.
+    super.stop();
+    executor.shutdown();
   }
 
   @Override

@@ -28,6 +28,7 @@ import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -54,29 +55,37 @@ import org.apache.zeppelin.interpreter.remote.InvokeResourceMethodEventMessage;
 import org.apache.zeppelin.interpreter.remote.ParagraphOutputDispatcher;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcess;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcessListener;
+import org.apache.zeppelin.interpreter.thrift.ExecutionIdentity;
 import org.apache.zeppelin.interpreter.thrift.InterpreterRPCException;
 import org.apache.zeppelin.interpreter.thrift.OutputAppendEvent;
 import org.apache.zeppelin.interpreter.thrift.OutputUpdateAllEvent;
 import org.apache.zeppelin.interpreter.thrift.OutputUpdateEvent;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterResultMessage;
+import org.apache.zeppelin.interpreter.thrift.RunParagraphsEvent;
+import org.apache.zeppelin.interpreter.thrift.WebUrlInfo;
 import org.apache.zeppelin.resource.Resource;
 import org.apache.zeppelin.resource.ResourceId;
 
 
 public class RemoteInterpreterEventServerTest {
-  
+  private OutputExecutions runs;
+
   @Test
   void updateOutputCompletesBeforeReturning() throws Exception {
     RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
     RemoteInterpreterEventServer server = serverWithListener(listener);
     try {
-      server.appendOutput(new OutputAppendEvent("note", "para", 0, "before", "owner"));
-      server.updateOutput(new OutputUpdateEvent("note", "para", 0, "TEXT", "final", "owner"));
+      runs.begin("note", "para", "owner");
+      server.appendOutput(runs.process, runs.identity("note", "para"),
+          new OutputAppendEvent("note", "para", 0, "before", "owner"));
+      server.updateOutput(runs.process, runs.identity("note", "para"),
+          new OutputUpdateEvent("note", "para", 0, "TEXT", "final", "owner"));
       // A caller may publish terminal status as soon as the RPC returns.
       verify(listener).onParagraphOutputUpdated(
           "note", "para", 0, "owner", InterpreterResult.Type.TEXT, "final");
-      server.appendOutput(new OutputAppendEvent("note", "para", 0, "after", "owner"));
-      server.checkpointOutput("note", "para");
+      server.appendOutput(runs.process, runs.identity("note", "para"),
+          new OutputAppendEvent("note", "para", 0, "after", "owner"));
+      server.checkpointOutput(runs.process, runs.identity("note", "para"));
       InOrder order = inOrder(listener);
       order.verify(listener).onParagraphOutputAppend("note", "para", 0, "owner", "before");
       order.verify(listener).onParagraphOutputUpdated(
@@ -94,15 +103,18 @@ public class RemoteInterpreterEventServerTest {
     RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
     RemoteInterpreterEventServer server = serverWithListener(listener);
     try {
-      server.appendOutput(new OutputAppendEvent(
-          "note", "para", 0, "append", "alice"));
-      server.updateOutput(new OutputUpdateEvent(
-          "note", "para", 0, "TEXT", "update", "bob"));
-      server.updateAllOutput(new OutputUpdateAllEvent("note", "para", Collections.singletonList(
-          new RemoteInterpreterResultMessage("HTML", "replacement")), "carol"));
+      server.appendOutput(runs.process, runs.begin("note", "para", "alice"),
+          new OutputAppendEvent("note", "para", 0, "append", "alice"));
+      server.checkpointOutput(runs.process, runs.identity("note", "para"));
+      server.updateOutput(runs.process, runs.begin("note", "para", "bob"),
+          new OutputUpdateEvent("note", "para", 0, "TEXT", "update", "bob"));
+      server.updateAllOutput(runs.process, runs.begin("note", "para", "carol"),
+          new OutputUpdateAllEvent("note", "para", Collections.singletonList(
+              new RemoteInterpreterResultMessage("HTML", "replacement")), "carol"));
 
       InOrder order = inOrder(listener);
       order.verify(listener).onParagraphOutputAppend("note", "para", 0, "alice", "append");
+      order.verify(listener).checkpointOutput("note", "para");
       order.verify(listener).onParagraphOutputUpdated(
           "note", "para", 0, "bob", InterpreterResult.Type.TEXT, "update");
       order.verify(listener).onParagraphOutputClear("note", "para", "carol");
@@ -119,8 +131,10 @@ public class RemoteInterpreterEventServerTest {
     RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
     RemoteInterpreterEventServer server = serverWithListener(listener);
     try {
-      server.appendOutput(new OutputAppendEvent("note", "para", 0, "pending", "owner"));
-      server.checkpointOutput("note", "para");
+      runs.begin("note", "para", "owner");
+      server.appendOutput(runs.process, runs.identity("note", "para"),
+          new OutputAppendEvent("note", "para", 0, "pending", "owner"));
+      server.checkpointOutput(runs.process, runs.identity("note", "para"));
       InOrder order = inOrder(listener);
       order.verify(listener).onParagraphOutputAppend("note", "para", 0, "owner", "pending");
       order.verify(listener).checkpointOutput("note", "para");
@@ -134,13 +148,16 @@ public class RemoteInterpreterEventServerTest {
     RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
     RemoteInterpreterEventServer server = serverWithListener(listener);
     try {
-      server.appendOutput(new OutputAppendEvent("note", "para", 0, "old", null));
-      server.updateAllOutput(new OutputUpdateAllEvent("note", "para", Arrays.asList(
-          new RemoteInterpreterResultMessage("HTML", "replacement"),
-          new RemoteInterpreterResultMessage("TEXT", "second")), null));
+      server.appendOutput(runs.process, runs.identity("note", "para"),
+          new OutputAppendEvent("note", "para", 0, "old", null));
+      server.updateAllOutput(runs.process, runs.identity("note", "para"),
+          new OutputUpdateAllEvent("note", "para", Arrays.asList(
+              new RemoteInterpreterResultMessage("HTML", "replacement"),
+              new RemoteInterpreterResultMessage("TEXT", "second")), null));
       verify(listener).onParagraphOutputUpdated("note", "para", 1, null, InterpreterResult.Type.TEXT, "second");
-      server.appendOutput(new OutputAppendEvent("note", "para", 1, "new", null));
-      server.checkpointOutput("note", "para");
+      server.appendOutput(runs.process, runs.identity("note", "para"),
+          new OutputAppendEvent("note", "para", 1, "new", null));
+      server.checkpointOutput(runs.process, runs.identity("note", "para"));
       InOrder order = inOrder(listener);
       order.verify(listener).onParagraphOutputAppend("note", "para", 0, null, "old");
       order.verify(listener).onParagraphOutputClear("note", "para", null);
@@ -159,8 +176,10 @@ public class RemoteInterpreterEventServerTest {
     RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
     RemoteInterpreterEventServer server = serverWithListener(listener);
     try {
-      server.appendOutput(new OutputAppendEvent("note", "para", 0, "old", null));
-      server.updateAllOutput(new OutputUpdateAllEvent("note", "para", Collections.emptyList(), null));
+      server.appendOutput(runs.process, runs.identity("note", "para"),
+          new OutputAppendEvent("note", "para", 0, "old", null));
+      server.updateAllOutput(runs.process, runs.identity("note", "para"),
+          new OutputUpdateAllEvent("note", "para", Collections.emptyList(), null));
       InOrder order = inOrder(listener);
       order.verify(listener).onParagraphOutputAppend("note", "para", 0, null, "old");
       order.verify(listener).onParagraphOutputClear("note", "para", null);
@@ -216,7 +235,8 @@ public class RemoteInterpreterEventServerTest {
 
     ExecutorService callers = Executors.newSingleThreadExecutor();
     try {
-      server.appendOutput(new OutputAppendEvent("note", "first", 0, "old", null));
+      server.appendOutput(runs.process, runs.identity("note", "first"),
+          new OutputAppendEvent("note", "first", 0, "old", null));
       dispatcherOf(server).flush();
       assertTrue(entered.await(5, TimeUnit.SECONDS));
       Future<?> boundary = callers.submit(() -> {
@@ -274,10 +294,12 @@ public class RemoteInterpreterEventServerTest {
     }).when(listener).onParagraphOutputAppend("BB", "para", 0, null, "periodic");
     ExecutorService callers = Executors.newSingleThreadExecutor();
     try {
-      server.appendOutput(new OutputAppendEvent("Aa", "para", 0, "blocked", null));
+      server.appendOutput(runs.process, runs.identity("Aa", "para"),
+          new OutputAppendEvent("Aa", "para", 0, "blocked", null));
       dispatcherOf(server).flush();
       assertTrue(entered.await(5, TimeUnit.SECONDS));
-      server.appendOutput(new OutputAppendEvent("BB", "para", 0, "periodic", null));
+      server.appendOutput(runs.process, runs.identity("BB", "para"),
+          new OutputAppendEvent("BB", "para", 0, "periodic", null));
       dispatcherOf(server).flush();
       assertTrue(otherAppend.await(5, TimeUnit.SECONDS));
       Future<?> independent = callers.submit(() -> {
@@ -355,7 +377,8 @@ public class RemoteInterpreterEventServerTest {
         return null;
       });
       assertTrue(entered.await(5, TimeUnit.SECONDS));
-      server.appendOutput(new OutputAppendEvent("note", "para", 0, "later", null));
+      server.appendOutput(runs.process, runs.identity("note", "para"),
+          new OutputAppendEvent("note", "para", 0, "later", null));
       dispatcherOf(server).flush();
 
       verify(listener, never()).onParagraphOutputAppend("note", "para", 0, null, "later");
@@ -364,7 +387,7 @@ public class RemoteInterpreterEventServerTest {
 
       release.countDown();
       boundary.get(5, TimeUnit.SECONDS);
-      server.checkpointOutput("note", "drained");
+      server.checkpointOutput(runs.process, runs.identity("note", "drained"));
 
       assertTrue(boundaryCompleted.get());
       assertFalse(rpcReturnedEarly.get(), "RPC must wait for boundary completion");
@@ -401,8 +424,9 @@ public class RemoteInterpreterEventServerTest {
       InterpreterRPCException failure = assertThrows(InterpreterRPCException.class,
           () -> callBoundary(server, "note", "gone", operation));
       assertTrue(failure.getErrorMessage().contains("paragraph removed"));
-      server.appendOutput(new OutputAppendEvent("note", "present", 0, "good", null));
-      server.checkpointOutput("note", "present");
+      server.appendOutput(runs.process, runs.identity("note", "present"),
+          new OutputAppendEvent("note", "present", 0, "good", null));
+      server.checkpointOutput(runs.process, runs.identity("note", "present"));
       verify(listener).onParagraphOutputAppend("note", "present", 0, null, "good");
     } finally {
       server.stop();
@@ -415,11 +439,14 @@ public class RemoteInterpreterEventServerTest {
     RemoteInterpreterEventServer server = serverWithListener(listener);
     String output = "a".repeat(4 * 1024 * 1024 + 1);
     try {
-      server.appendOutput(new OutputAppendEvent("note", "para", 0, output, null));
-      server.updateOutput(new OutputUpdateEvent("note", "para", 0, "TEXT", output, null));
-      server.updateAllOutput(new OutputUpdateAllEvent("note", "para", List.of(
-          new RemoteInterpreterResultMessage("HTML", output)), null));
-      server.checkpointOutput("note", "para");
+      server.appendOutput(runs.process, runs.identity("note", "para"),
+          new OutputAppendEvent("note", "para", 0, output, null));
+      server.updateOutput(runs.process, runs.identity("note", "para"),
+          new OutputUpdateEvent("note", "para", 0, "TEXT", output, null));
+      server.updateAllOutput(runs.process, runs.identity("note", "para"),
+          new OutputUpdateAllEvent("note", "para", List.of(
+              new RemoteInterpreterResultMessage("HTML", output)), null));
+      server.checkpointOutput(runs.process, runs.identity("note", "para"));
       InOrder order = inOrder(listener);
       order.verify(listener).onParagraphOutputAppend("note", "para", 0, null, output);
       order.verify(listener).onParagraphOutputUpdated("note", "para", 0, null, InterpreterResult.Type.TEXT, output);
@@ -441,9 +468,10 @@ public class RemoteInterpreterEventServerTest {
     RemoteInterpreterEventServer server = serverWithListener(listener, zConf);
     try {
       for (String output : List.of("a", "b", "c", "d")) {
-        server.appendOutput(new OutputAppendEvent("note", "para", 0, output, null));
+        server.appendOutput(runs.process, runs.identity("note", "para"),
+            new OutputAppendEvent("note", "para", 0, output, null));
       }
-      server.checkpointOutput("note", "para");
+      server.checkpointOutput(runs.process, runs.identity("note", "para"));
       InOrder order = inOrder(listener);
       order.verify(listener).onParagraphOutputAppend("note", "para", 0, null, "ab");
       order.verify(listener).onParagraphOutputAppend("note", "para", 0, null, "cd");
@@ -460,7 +488,8 @@ public class RemoteInterpreterEventServerTest {
     RemoteInterpreterEventServer server = serverWithListener(listener);
     server.stop();
     assertThrows(InterpreterRPCException.class, () ->
-        server.appendOutput(new OutputAppendEvent("note", "para", 0, "late", null)));
+        server.appendOutput(runs.process, runs.identity("note", "para"),
+            new OutputAppendEvent("note", "para", 0, "late", null)));
     for (String operation : Arrays.asList("UPDATE", "UPDATE_ALL", "CHECKPOINT")) {
       assertThrows(InterpreterRPCException.class,
           () -> callBoundary(server, "note", "para", operation));
@@ -483,7 +512,7 @@ public class RemoteInterpreterEventServerTest {
     AtomicReference<Throwable> failure = new AtomicReference<>();
     Thread caller = new Thread(() -> {
       try {
-        server.checkpointOutput("note", "para");
+        server.checkpointOutput(runs.process, runs.identity("note", "para"));
       } catch (Throwable e) {
         failure.set(e);
         interruptPreserved.set(Thread.currentThread().isInterrupted());
@@ -498,8 +527,9 @@ public class RemoteInterpreterEventServerTest {
       assertTrue(failure.get() instanceof InterpreterRPCException);
       assertTrue(interruptPreserved.get());
       release.countDown();
-      server.appendOutput(new OutputAppendEvent("note", "para", 0, "after", null));
-      server.checkpointOutput("note", "done");
+      server.appendOutput(runs.process, runs.identity("note", "para"),
+          new OutputAppendEvent("note", "para", 0, "after", null));
+      server.checkpointOutput(runs.process, runs.identity("note", "done"));
       InOrder order = inOrder(listener);
       order.verify(listener).checkpointOutput("note", "para");
       order.verify(listener).onParagraphOutputAppend("note", "para", 0, null, "after");
@@ -512,14 +542,106 @@ public class RemoteInterpreterEventServerTest {
     }
   }
 
+  @Test
+  void retiredProcessCannotUpdateReplacementWithSameLogicalId() throws Exception {
+    RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
+    RemoteInterpreterEventServer server = serverWithListener(listener);
+    try {
+      assertTrue(server.getProcessRegistry().retire(runs.attachment));
+      OutputExecutions replacement = new OutputExecutions(server.getProcessRegistry());
+      WebUrlInfo url = new WebUrlInfo("group", "https://current");
+      assertThrows(InterpreterRPCException.class, () -> server.sendWebUrl(runs.process, url));
+      assertThrows(InterpreterRPCException.class, () -> server.sendWebUrl(replacement.process,
+          new WebUrlInfo("another", "https://wrong")));
+      verify(runs.group, never()).setWebUrl(any());
+      verify(replacement.group, never()).setWebUrl(any());
+      server.sendWebUrl(replacement.process, url);
+      verify(replacement.group).setWebUrl("https://current");
+    } finally {
+      server.stop();
+    }
+  }
+
+  @Test
+  void rerunRejectsLateCallbacksAndDiscardsOnlySupersededBufferedOutput() throws Exception {
+    RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
+    RemoteInterpreterEventServer server = serverWithListener(listener);
+    try {
+      ExecutionIdentity first = runs.begin("note", "para", "alice");
+      OutputAppendEvent old = new OutputAppendEvent("note", "para", 0, "old", "alice");
+      server.appendOutput(runs.process, first, old);
+      ExecutionIdentity current = runs.begin("note", "para", "alice");
+      assertThrows(InterpreterRPCException.class, () -> server.appendOutput(runs.process, first, old));
+      assertThrows(InterpreterRPCException.class, () -> server.checkpointOutput(runs.process, first));
+      assertThrows(InterpreterRPCException.class, () -> server.runParagraphs(runs.process, first,
+          new RunParagraphsEvent("target", List.of(), List.of(), "para")));
+      server.appendOutput(runs.process, current,
+          new OutputAppendEvent("note", "para", 0, "fresh", "alice"));
+      server.checkpointOutput(runs.process, current);
+      verify(listener).onParagraphOutputAppend("note", "para", 0, "alice", "fresh");
+      verify(listener).checkpointOutput("note", "para");
+      verifyNoMoreInteractions(listener);
+    } finally {
+      server.stop();
+    }
+  }
+
+  @Test
+  void currentExecutionCannotRedirectOutputOrMetadata() throws Exception {
+    RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
+    RemoteInterpreterEventServer server = serverWithListener(listener);
+    try {
+      ExecutionIdentity execution = runs.begin("note", "para", "alice");
+      assertThrows(InterpreterRPCException.class, () -> server.appendOutput(runs.process, execution,
+          new OutputAppendEvent("note", "other", 0, "wrong paragraph", "alice")));
+      assertThrows(InterpreterRPCException.class, () -> server.updateOutput(runs.process, execution,
+          new OutputUpdateEvent("other", "para", 0, "TEXT", "wrong note", "alice")));
+      assertThrows(InterpreterRPCException.class, () -> server.updateAllOutput(runs.process, execution,
+          new OutputUpdateAllEvent("note", "para", List.of(), "bob")));
+      assertThrows(InterpreterRPCException.class, () -> server.sendParagraphInfo(runs.process,
+          execution, "{\"noteId\":\"note\",\"paraId\":\"other\"}"));
+      assertThrows(InterpreterRPCException.class, () -> server.runParagraphs(runs.process, execution,
+          new RunParagraphsEvent("target", List.of(), List.of(), "other")));
+      server.runParagraphs(runs.process, execution,
+          new RunParagraphsEvent("target", List.of("selected"), List.of(), "para"));
+      verify(listener).runParagraphs("target", List.of(), List.of("selected"), "para");
+      verifyNoMoreInteractions(listener);
+    } finally {
+      server.stop();
+    }
+  }
+
+  @Test
+  void rerunDuringClearStopsReplacementsBeforeTheyReachTheNewExecution() throws Exception {
+    RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
+    RemoteInterpreterEventServer server = serverWithListener(listener);
+    try {
+      ExecutionIdentity execution = runs.identity("note", "para");
+      doAnswer(call -> {
+        runs.begin("note", "para", null);
+        return null;
+      }).when(listener).onParagraphOutputClear("note", "para", null);
+      assertThrows(InterpreterRPCException.class, () -> server.updateAllOutput(runs.process,
+          execution, new OutputUpdateAllEvent("note", "para",
+              List.of(new RemoteInterpreterResultMessage("TEXT", "old")), null)));
+      verify(listener).onParagraphOutputClear("note", "para", null);
+      verifyNoMoreInteractions(listener);
+    } finally {
+      server.stop();
+    }
+  }
+
   private void callBoundary(RemoteInterpreterEventServer server, String noteId,
                             String paragraphId, String operation) throws Exception {
     if ("UPDATE".equals(operation)) {
-      server.updateOutput(new OutputUpdateEvent(noteId, paragraphId, 0, "TEXT", "replacement", null));
+      server.updateOutput(runs.process, runs.identity(noteId, paragraphId),
+          new OutputUpdateEvent(noteId, paragraphId, 0, "TEXT", "replacement", null));
     } else if ("UPDATE_ALL".equals(operation)) {
-      server.updateAllOutput(new OutputUpdateAllEvent(noteId, paragraphId, Collections.singletonList(new RemoteInterpreterResultMessage("TEXT", "replacement")), null));
+      server.updateAllOutput(runs.process, runs.identity(noteId, paragraphId),
+          new OutputUpdateAllEvent(noteId, paragraphId, Collections.singletonList(
+              new RemoteInterpreterResultMessage("TEXT", "replacement")), null));
     } else {
-      server.checkpointOutput(noteId, paragraphId);
+      server.checkpointOutput(runs.process, runs.identity(noteId, paragraphId));
     }
   }
 
@@ -532,7 +654,9 @@ public class RemoteInterpreterEventServerTest {
       RemoteInterpreterProcessListener listener, ZeppelinConfiguration zConf) {
     InterpreterSettingManager manager = mock(InterpreterSettingManager.class);
     when(manager.getRemoteInterpreterProcessListener()).thenReturn(listener);
-    return new RemoteInterpreterEventServer(zConf, manager);
+    RemoteInterpreterEventServer server = new RemoteInterpreterEventServer(zConf, manager);
+    runs = new OutputExecutions(server.getProcessRegistry());
+    return server;
   }
 
   private ZeppelinConfiguration outputConfiguration() {
@@ -557,6 +681,7 @@ public class RemoteInterpreterEventServerTest {
     InterpreterSettingManager manager = mock(InterpreterSettingManager.class);
     RemoteInterpreterEventServer server = new RemoteInterpreterEventServer(zConf, manager);
 
+    runs = new OutputExecutions(server.getProcessRegistry());
     ManagedInterpreterGroup interpreterGroup = mock(ManagedInterpreterGroup.class);
     RemoteInterpreterProcess remoteInterpreterProcess = mock(RemoteInterpreterProcess.class);
       
@@ -586,7 +711,7 @@ public class RemoteInterpreterEventServerTest {
 
     InterpreterRPCException exception = assertThrows(
         InterpreterRPCException.class,
-        () -> server.invokeMethod("caller-group-id", message.toJson()));
+        () -> server.invokeMethod(runs.process, message.toJson()));
       
     assertTrue(exception.toString().contains("failed on second serialization"));
   }

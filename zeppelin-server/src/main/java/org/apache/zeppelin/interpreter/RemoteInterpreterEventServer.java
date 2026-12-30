@@ -30,6 +30,7 @@ import org.apache.thrift.transport.TServerSocket;
 import org.apache.thrift.transport.TTransportException;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.display.AngularObject;
+import org.apache.zeppelin.interpreter.InterpreterProcessRegistry.Execution;
 import org.apache.zeppelin.interpreter.remote.AppendOutputRunner;
 import org.apache.zeppelin.interpreter.remote.InvokeResourceMethodEventMessage;
 import org.apache.zeppelin.interpreter.remote.ParagraphOutputDispatcher;
@@ -37,9 +38,11 @@ import org.apache.zeppelin.interpreter.remote.RemoteAngularObject;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcess;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcessListener;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterUtils;
+import org.apache.zeppelin.interpreter.thrift.ExecutionIdentity;
 import org.apache.zeppelin.interpreter.thrift.InterpreterRPCException;
 import org.apache.zeppelin.interpreter.thrift.LibraryMetadata;
 import org.apache.zeppelin.interpreter.thrift.ParagraphInfo;
+import org.apache.zeppelin.interpreter.thrift.ProcessIdentity;
 import org.apache.zeppelin.interpreter.thrift.RegisterInfo;
 import org.apache.zeppelin.interpreter.thrift.OutputAppendEvent;
 import org.apache.zeppelin.interpreter.thrift.OutputUpdateAllEvent;
@@ -69,6 +72,7 @@ import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -94,6 +98,11 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   private ScheduledFuture<?> appendFuture;
   private final ParagraphOutputDispatcher outputDispatcher;
   private final RemoteInterpreterProcessListener listener;
+  private final InterpreterProcessRegistry processRegistry = new InterpreterProcessRegistry();
+
+  public InterpreterProcessRegistry getProcessRegistry() {
+    return processRegistry;
+  }
 
   public RemoteInterpreterEventServer(ZeppelinConfiguration zConf,
                                       InterpreterSettingManager interpreterSettingManager) {
@@ -171,87 +180,82 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   @Override
   public void registerInterpreterProcess(RegisterInfo registerInfo) throws InterpreterRPCException, TException {
-    InterpreterGroup interpreterGroup =
-        interpreterSettingManager.getInterpreterGroupById(registerInfo.getInterpreterGroupId());
-    if (interpreterGroup == null) {
-      LOGGER.warn("Unable to register interpreter process, because no such interpreterGroup: {}",
-              registerInfo.getInterpreterGroupId());
-      return;
-    }
-    RemoteInterpreterProcess interpreterProcess =
-        ((ManagedInterpreterGroup) interpreterGroup).getInterpreterProcess();
-    if (interpreterProcess == null) {
-      LOGGER.warn("Unable to register interpreter process, because no interpreter process associated with " +
-              "interpreterGroup: {}", registerInfo.getInterpreterGroupId());
-      return;
-    }
-    LOGGER.info("Register interpreter process: {}:{}, interpreterGroup: {}",
-            registerInfo.getHost(), registerInfo.getPort(), registerInfo.getInterpreterGroupId());
-    interpreterProcess.processStarted(registerInfo.port, registerInfo.host);
+    processRegistry.register(registerInfo);
   }
 
   @Override
-  public void unRegisterInterpreterProcess(String intpGroupId) throws InterpreterRPCException, TException {
-    LOGGER.info("Unregister interpreter process: {}", intpGroupId);
-    InterpreterGroup interpreterGroup =
-            interpreterSettingManager.getInterpreterGroupById(intpGroupId);
-    if (interpreterGroup == null) {
-      LOGGER.warn("Unable to unregister interpreter process because no such interpreterGroup: {}",
-              intpGroupId);
-      return;
-    }
-    // Close RemoteInterpreter when RemoteInterpreterServer already timeout.
-    // Otherwise the ProgressBar will be missing when rerun after the RemoteInterpreterServer timeout
-    // and old RemoteInterpreterGroups will always alive after GC.
-    interpreterGroup.close();
-    interpreterSettingManager.removeInterpreterGroup(intpGroupId);
+  public void unRegisterInterpreterProcess(String registrationId) {
+    processRegistry.unregister(registrationId);
   }
 
   @Override
-  public void sendWebUrl(WebUrlInfo weburlInfo) throws InterpreterRPCException, TException {
-    InterpreterGroup interpreterGroup =
-            interpreterSettingManager.getInterpreterGroupById(weburlInfo.getInterpreterGroupId());
-    if (interpreterGroup == null) {
-      LOGGER.warn("Unable to sendWebUrl, because no such interpreterGroup: {}",
-              weburlInfo.getInterpreterGroupId());
-      return;
+  public void sendWebUrl(ProcessIdentity process, WebUrlInfo weburlInfo)
+      throws InterpreterRPCException {
+    ManagedInterpreterGroup group = getProcessRegistry().require(process);
+    if (!group.getId().equals(weburlInfo.getInterpreterGroupId())) {
+      throw new InterpreterRPCException("Web URL belongs to a different interpreter group");
     }
-    interpreterGroup.setWebUrl(weburlInfo.getWeburl());
+    group.setWebUrl(weburlInfo.getWeburl());
+  }
+
+  private static void requireTarget(ExecutionIdentity execution, String noteId, String paragraphId)
+      throws InterpreterRPCException {
+    if (!execution.getNoteId().equals(noteId) || !execution.getParagraphId().equals(paragraphId)) {
+      throw new InterpreterRPCException("Mismatched paragraph event target");
+    }
+  }
+
+  private Execution requireOutput(ProcessIdentity process, ExecutionIdentity identity,
+                                  String noteId, String paragraphId, String owner)
+      throws InterpreterRPCException {
+    Execution execution = getProcessRegistry().requireExecution(process, identity);
+    requireTarget(identity, noteId, paragraphId);
+    if (!Objects.equals(execution.getExecutionOwner(), owner)) {
+      throw new InterpreterRPCException("Mismatched output owner");
+    }
+    return execution;
   }
 
   @Override
-  public void appendOutput(OutputAppendEvent event) throws InterpreterRPCException, TException {
+  public void appendOutput(ProcessIdentity process, ExecutionIdentity identity,
+                           OutputAppendEvent event) throws InterpreterRPCException {
+    Execution execution = requireOutput(process, identity, event.getNoteId(),
+        event.getParagraphId(), event.getExecutionOwner());
     try {
-      outputDispatcher.appendOutput(event.getNoteId(), event.getParagraphId(), event.getIndex(),
-          event.getExecutionOwner(), event.getData());
+      outputDispatcher.appendOutput(execution, event.getIndex(), event.getData());
     } catch (IllegalStateException e) {
       throw new InterpreterRPCException(e.toString());
     }
   }
 
   @Override
-  public void updateOutput(OutputUpdateEvent event) throws InterpreterRPCException, TException {
+  public void updateOutput(ProcessIdentity process, ExecutionIdentity identity,
+                           OutputUpdateEvent event) throws InterpreterRPCException {
+    Execution execution = requireOutput(process, identity, event.getNoteId(),
+        event.getParagraphId(), event.getExecutionOwner());
     // Complete replacements before the interpreter can publish its terminal result.
-    awaitOutput(event.getNoteId(), () -> outputDispatcher.updateOutput(
-        event.getNoteId(), event.getParagraphId(), event.getIndex(),
-        event.getExecutionOwner(), InterpreterResult.Type.valueOf(event.getType()),
-        event.getData()));
+    awaitOutput(execution.getNoteId(), () -> outputDispatcher.updateOutput(
+        execution, event.getIndex(), InterpreterResult.Type.valueOf(event.getType()), event.getData()));
   }
 
   @Override
-  public void updateAllOutput(OutputUpdateAllEvent event) throws InterpreterRPCException, TException {
-    List<InterpreterResultMessage> messages = new ArrayList<>();
+  public void updateAllOutput(ProcessIdentity process, ExecutionIdentity identity,
+                              OutputUpdateAllEvent event) throws InterpreterRPCException {
+    Execution execution = requireOutput(process, identity, event.getNoteId(),
+        event.getParagraphId(), event.getExecutionOwner());
+    List<InterpreterResultMessage> messages = new ArrayList<>(event.getMsgSize());
     for (RemoteInterpreterResultMessage message : event.getMsg()) {
       messages.add(new InterpreterResultMessage(
           InterpreterResult.Type.valueOf(message.getType()), message.getData()));
     }
-    awaitOutput(event.getNoteId(), () -> outputDispatcher.updateAllOutput(
-        event.getNoteId(), event.getParagraphId(), event.getExecutionOwner(), messages));
+    awaitOutput(execution.getNoteId(), () -> outputDispatcher.updateAllOutput(execution, messages));
   }
 
   @Override
-  public void checkpointOutput(String noteId, String paragraphId) throws InterpreterRPCException, TException {
-    awaitOutput(noteId, () -> outputDispatcher.checkpointOutput(noteId, paragraphId));
+  public void checkpointOutput(ProcessIdentity process, ExecutionIdentity identity)
+      throws InterpreterRPCException {
+    Execution execution = getProcessRegistry().requireExecution(process, identity);
+    awaitOutput(execution.getNoteId(), () -> outputDispatcher.checkpointOutput(execution));
   }
 
   private void awaitOutput(String noteId, Supplier<Future<Void>> submission)
@@ -271,7 +275,13 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   }
 
   @Override
-  public void runParagraphs(RunParagraphsEvent event) throws InterpreterRPCException, TException {
+  public void runParagraphs(ProcessIdentity process, ExecutionIdentity execution,
+                            RunParagraphsEvent event) throws InterpreterRPCException {
+    getProcessRegistry().require(process, execution);
+    // ZeppelinContext.run can target a different note, but cannot change its caller.
+    if (!execution.getParagraphId().equals(event.getCurParagraphId())) {
+      throw new InterpreterRPCException("Mismatched calling paragraph");
+    }
     try {
       listener.runParagraphs(event.getNoteId(), event.getParagraphIndices(),
           event.getParagraphIds(), event.getCurParagraphId());
@@ -286,15 +296,9 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   }
 
   @Override
-  public void addAngularObject(String intpGroupId, String json) throws InterpreterRPCException, TException {
-    LOGGER.debug("Add AngularObject, interpreterGroupId: {}, json: {}", intpGroupId, json);
+  public void addAngularObject(ProcessIdentity process, String json) throws InterpreterRPCException {
+    ManagedInterpreterGroup interpreterGroup = getProcessRegistry().require(process);
     AngularObject<?> angularObject = AngularObject.fromJson(json);
-    InterpreterGroup interpreterGroup =
-        interpreterSettingManager.getInterpreterGroupById(intpGroupId);
-    if (interpreterGroup == null) {
-      LOGGER.warn("Invalid InterpreterGroupId: {}", intpGroupId);
-      return;
-    }
     interpreterGroup.getAngularObjectRegistry().add(angularObject.getName(),
         angularObject.get(), angularObject.getNoteId(), angularObject.getParagraphId());
 
@@ -303,7 +307,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
         interpreterSettingManager.getNotebook().processNote(angularObject.getNoteId(),
           note -> {
             if (note != null) {
-              note.addOrUpdateAngularObject(intpGroupId, angularObject);
+              note.addOrUpdateAngularObject(interpreterGroup.getId(), angularObject);
               interpreterSettingManager.getNotebook().saveNote(note, AuthenticationInfo.ANONYMOUS);
             }
             return null;
@@ -315,13 +319,10 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   }
 
   @Override
-  public void updateAngularObject(String intpGroupId, String json) throws InterpreterRPCException, TException {
+  public void updateAngularObject(ProcessIdentity process, String json)
+      throws InterpreterRPCException {
+    ManagedInterpreterGroup interpreterGroup = getProcessRegistry().require(process);
     AngularObject<?> angularObject = AngularObject.fromJson(json);
-    InterpreterGroup interpreterGroup =
-        interpreterSettingManager.getInterpreterGroupById(intpGroupId);
-    if (interpreterGroup == null) {
-      throw new InterpreterRPCException("Invalid InterpreterGroupId: " + intpGroupId);
-    }
     AngularObject localAngularObject = interpreterGroup.getAngularObjectRegistry().get(
         angularObject.getName(), angularObject.getNoteId(), angularObject.getParagraphId());
     if (localAngularObject instanceof RemoteAngularObject) {
@@ -337,7 +338,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
         interpreterSettingManager.getNotebook().processNote(angularObject.getNoteId(),
             note -> {
               if (note != null) {
-                note.addOrUpdateAngularObject(intpGroupId, angularObject);
+                note.addOrUpdateAngularObject(interpreterGroup.getId(), angularObject);
                 interpreterSettingManager.getNotebook().saveNote(note, AuthenticationInfo.ANONYMOUS);
               }
               return null;
@@ -349,15 +350,9 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   }
 
   @Override
-  public void removeAngularObject(String intpGroupId,
-                                  String noteId,
-                                  String paragraphId,
-                                  String name) throws InterpreterRPCException, TException {
-    InterpreterGroup interpreterGroup =
-        interpreterSettingManager.getInterpreterGroupById(intpGroupId);
-    if (interpreterGroup == null) {
-      throw new InterpreterRPCException("Invalid InterpreterGroupId: " + intpGroupId);
-    }
+  public void removeAngularObject(ProcessIdentity process, String noteId,
+                                  String paragraphId, String name) throws InterpreterRPCException {
+    ManagedInterpreterGroup interpreterGroup = getProcessRegistry().require(process);
     interpreterGroup.getAngularObjectRegistry().remove(name, noteId, paragraphId);
 
     if (noteId != null) {
@@ -367,7 +362,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
             if (note == null) {
               throw new IOException("Fail to get note: " + noteId);
             }
-            note.deleteAngularObject(intpGroupId, noteId, paragraphId, name);
+            note.deleteAngularObject(interpreterGroup.getId(), noteId, paragraphId, name);
             return null;
           });
       } catch (IOException e) {
@@ -377,27 +372,25 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   }
 
   @Override
-  public void sendParagraphInfo(String intpGroupId, String json) throws InterpreterRPCException, TException {
-    InterpreterGroup interpreterGroup =
-        interpreterSettingManager.getInterpreterGroupById(intpGroupId);
-    if (interpreterGroup == null) {
-      throw new InterpreterRPCException("Invalid InterpreterGroupId: " + intpGroupId);
-    }
-
+  public void sendParagraphInfo(ProcessIdentity process, ExecutionIdentity execution, String json)
+      throws InterpreterRPCException {
+    ManagedInterpreterGroup interpreterGroup = getProcessRegistry().require(process, execution);
     Map<String, String> paraInfos = GSON.fromJson(json,
         new TypeToken<Map<String, String>>() {
         }.getType());
     String noteId = paraInfos.get("noteId");
     String paraId = paraInfos.get("paraId");
-    String settingId = ((ManagedInterpreterGroup) interpreterGroup).getInterpreterSetting().getId();
-    if (noteId != null && paraId != null && settingId != null) {
+    requireTarget(execution, noteId, paraId);
+    String settingId = interpreterGroup.getInterpreterSetting().getId();
+    if (settingId != null) {
       listener.onParaInfosReceived(noteId, paraId, settingId, paraInfos);
     }
   }
 
   @Override
-  public List<String> getAllResources(String intpGroupId) throws InterpreterRPCException, TException {
-    ResourceSet resourceSet = getAllResourcePoolExcept(intpGroupId);
+  public List<String> getAllResources(ProcessIdentity process) throws InterpreterRPCException {
+    ManagedInterpreterGroup source = getProcessRegistry().require(process);
+    ResourceSet resourceSet = getAllResourcePoolExcept(source.getId());
     List<String> resourceList = new LinkedList<>();
     for (Resource r : resourceSet) {
       resourceList.add(r.toJson());
@@ -406,9 +399,11 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   }
 
   @Override
-  public ByteBuffer getResource(String resourceIdJson) throws InterpreterRPCException, TException {
+  public ByteBuffer getResource(ProcessIdentity process, String resourceIdJson)
+      throws InterpreterRPCException {
+    ManagedInterpreterGroup source = getProcessRegistry().require(process);
     ResourceId resourceId = ResourceId.fromJson(resourceIdJson);
-    Object o = getResource(resourceId);
+    Object o = getResource(resourceGroup(source, resourceId), resourceId);
     ByteBuffer obj;
     if (o == null) {
       obj = ByteBuffer.allocate(0);
@@ -422,19 +417,14 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     return obj;
   }
 
-  /**
-   *
-   * @param intpGroupId caller interpreter group id
-   * @param invokeMethodJson invoke information
-   * @return
-   * @throws TException
-   */
   @Override
-  public ByteBuffer invokeMethod(String intpGroupId, String invokeMethodJson)
-          throws InterpreterRPCException, TException {
+  public ByteBuffer invokeMethod(ProcessIdentity process, String invokeMethodJson)
+      throws InterpreterRPCException {
+    ManagedInterpreterGroup source = getProcessRegistry().require(process);
     InvokeResourceMethodEventMessage invokeMethodMessage =
         InvokeResourceMethodEventMessage.fromJson(invokeMethodJson);
-    Object ret = invokeResourceMethod(intpGroupId, invokeMethodMessage);
+    Object ret = invokeResourceMethod(resourceGroup(source, invokeMethodMessage.resourceId),
+        invokeMethodMessage);
     ByteBuffer obj = null;
     if (ret == null) {
       obj = ByteBuffer.allocate(0);
@@ -450,8 +440,9 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   }
 
   @Override
-  public List<ParagraphInfo> getParagraphList(String user, String noteId)
-          throws InterpreterRPCException, TException {
+  public List<ParagraphInfo> getParagraphList(ProcessIdentity process, String user, String noteId)
+      throws InterpreterRPCException, TException {
+    getProcessRegistry().require(process);
     LOGGER.info("get paragraph list from remote interpreter noteId: {}, user = {}",noteId, user);
 
     if (user != null && noteId != null) {
@@ -468,11 +459,16 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     }
   }
 
-  private Object invokeResourceMethod(String intpGroupId,
+  private ManagedInterpreterGroup resourceGroup(ManagedInterpreterGroup source, ResourceId resource) {
+    // Distributed resources can belong to another group. Never resolve the caller by logical ID.
+    String poolId = resource.getResourcePoolId();
+    return source.getId().equals(poolId)
+        ? source : interpreterSettingManager.getInterpreterGroupById(poolId);
+  }
+
+  private Object invokeResourceMethod(ManagedInterpreterGroup intpGroup,
                                       final InvokeResourceMethodEventMessage message) {
     final ResourceId resourceId = message.resourceId;
-    ManagedInterpreterGroup intpGroup =
-        interpreterSettingManager.getInterpreterGroupById(resourceId.getResourcePoolId());
     if (intpGroup == null) {
       return null;
     }
@@ -520,9 +516,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     return null;
   }
 
-  private Object getResource(final ResourceId resourceId) {
-    ManagedInterpreterGroup intpGroup = interpreterSettingManager
-        .getInterpreterGroupById(resourceId.getResourcePoolId());
+  private Object getResource(ManagedInterpreterGroup intpGroup, ResourceId resourceId) {
     if (intpGroup == null) {
       return null;
     }
@@ -566,10 +560,11 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   }
 
   @Override
-  public void updateParagraphConfig(String noteId,
-                                    String paragraphId,
-                                    Map<String, String> config)
-          throws InterpreterRPCException, TException {
+  public void updateParagraphConfig(ProcessIdentity process, ExecutionIdentity execution,
+                                    Map<String, String> config) throws InterpreterRPCException {
+    getProcessRegistry().require(process, execution);
+    String noteId = execution.getNoteId();
+    String paragraphId = execution.getParagraphId();
     try {
       LOGGER.info("Update paragraph config");
       interpreterSettingManager.getNotebook().processNote(noteId,
@@ -584,6 +579,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   }
 
+  // Bootstrap library downloads precede process registration.
   @Override
   public List<LibraryMetadata> getAllLibraryMetadatas(String interpreter) throws TException {
     Optional<Path> interpreterLocalRepo = resolveInterpreterRepository(interpreter);

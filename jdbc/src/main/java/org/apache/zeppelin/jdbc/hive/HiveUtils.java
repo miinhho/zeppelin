@@ -202,7 +202,7 @@ public class HiveUtils {
       infos.put("tooltip", "View in YARN WEB UI");
       infos.put("noteId", context.getNoteId());
       infos.put("paraId", context.getParagraphId());
-      context.getIntpEventClient().onParaInfosReceived(infos);
+      context.getIntpEventClient().onParaInfosReceived(context.getExecutionIdentity(), infos);
       return true;
     } else {
       return false;

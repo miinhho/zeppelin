@@ -711,14 +711,9 @@ public class Note implements JsonSerializable {
           if (params != null && !params.isEmpty()) {
             p.settings.setParams(params);
           }
-          Interpreter interpreter = p.getBindedInterpreter();
-          if (interpreter != null) {
-            // set interpreter property to execution.mode to be note
-            // so that it could use the correct scheduler. see ZEPPELIN-4832
-            interpreter.setProperty(".execution.mode", "note");
-            interpreter.setProperty(".noteId", id);
-          }
-          // Must run each paragraph in blocking way.
+          // Resolve here so a missing interpreter skips only this paragraph.
+          p.getBindedInterpreter();
+          // Order this request by waiting for each paragraph, not by serializing the session.
           if (!run(p.getId(), true)) {
             LOGGER.warn("Skip running the remain notes because paragraph {} fails", p.getId());
             return;

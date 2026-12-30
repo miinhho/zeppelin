@@ -19,11 +19,9 @@
 package org.apache.zeppelin.service;
 
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
-import org.apache.zeppelin.interpreter.InterpreterGroup;
 import org.apache.zeppelin.interpreter.InterpreterSettingManager;
 import org.apache.zeppelin.interpreter.ManagedInterpreterGroup;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcess;
-import org.apache.zeppelin.notebook.Note;
 import org.apache.zeppelin.notebook.Notebook;
 import org.apache.zeppelin.common.SessionInfo;
 import org.apache.zeppelin.scheduler.ExecutorFactory;
@@ -33,7 +31,6 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -65,23 +62,16 @@ public class SessionManagerService {
         zConf.getInt(ZeppelinConfiguration.ConfVars.ZEPPELIN_SESSION_CHECK_INTERVAL);
     this.sessionCheckerExecutor.scheduleAtFixedRate(() -> {
       LOGGER.info("Start session check task");
-      Iterator<Map.Entry<String, SessionInfo>> iter = sessions.entrySet().iterator();
-      while(iter.hasNext()) {
-        Map.Entry<String, SessionInfo> entry = iter.next();
-        SessionInfo sessionInfo = null;
+      for (String sessionId : sessions.keySet()) {
         try {
-          sessionInfo = getSessionInfo(entry.getKey());
-          if (sessionInfo != null && sessionInfo.getState().equalsIgnoreCase("Stopped")) {
-            LOGGER.info("Session {} has been stopped, remove it and its associated note", entry.getKey());
-            try {
-              notebook.removeNote(sessionInfo.getNoteId(), AuthenticationInfo.ANONYMOUS);
-            } catch (IOException e) {
-              LOGGER.warn("Fail to remove session note: " + sessionInfo.getNoteId(), e);
-            }
-            iter.remove();
+          SessionInfo sessionInfo = getSessionInfo(sessionId);
+          if (sessionInfo != null && SessionState.STOPPED.name().equalsIgnoreCase(sessionInfo.getState())
+              && sessions.remove(sessionId, sessionInfo)) {
+            LOGGER.info("Removing stopped session {} and its associated note", sessionId);
+            closeSession(sessionInfo);
           }
         } catch (Exception e) {
-          LOGGER.warn("Fail to check session for session: " + entry.getKey(), e);
+          LOGGER.warn("Failed to check session {}", sessionId, e);
         }
       }
     }, sessionCheckerInterval, sessionCheckerInterval, TimeUnit.MILLISECONDS);
@@ -136,16 +126,20 @@ public class SessionManagerService {
     if (sessionInfo == null) {
       throw new Exception("No such session: " + sessionId);
     }
-    // stop the associated interpreter process
-    ManagedInterpreterGroup interpreterGroup = this.interpreterSettingManager.getInterpreterGroupById(sessionId);
-    if (interpreterGroup == null) {
-      LOGGER.info("No interpreterGroup for session: {}", sessionId);
-      return;
-    }
-    interpreterGroup.getInterpreterSetting().closeInterpreters(sessionId);
+    closeSession(sessionInfo);
+  }
 
-    // remove associated session note
-    notebook.removeNote(sessionInfo.getNoteId(), AuthenticationInfo.ANONYMOUS);
+  private void closeSession(SessionInfo sessionInfo) throws IOException {
+    // The session, not its backing note, owns the dedicated group.
+    try {
+      ManagedInterpreterGroup group =
+          interpreterSettingManager.getInterpreterGroupById(sessionInfo.getSessionId());
+      if (group != null) {
+        group.close();
+      }
+    } finally {
+      notebook.removeNote(sessionInfo.getNoteId(), AuthenticationInfo.ANONYMOUS);
+    }
   }
 
   /**

@@ -201,6 +201,7 @@ public class SparkInterpreter extends AbstractInterpreter {
                                              InterpreterContext context) throws InterpreterException {
     context.out.clear();
     sc.setJobGroup(Utils.buildJobGroupId(context), Utils.buildJobDesc(context), false);
+    sc.setLocalProperty(SparkUtils.EXECUTION_ID, context.getExecutionId());
     // set spark.scheduler.pool to null to clear the pool assosiated with this paragraph
     // sc.setLocalProperty("spark.scheduler.pool", null) will clean the pool
     sc.setLocalProperty("spark.scheduler.pool", context.getLocalProperties().get("pool"));

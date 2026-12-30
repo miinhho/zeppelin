@@ -47,7 +47,7 @@ public class YarnUtils {
         infos.put("tooltip", "View in Flink web UI");
         infos.put("noteId", context.getNoteId());
         infos.put("paraId", context.getParagraphId());
-        context.getIntpEventClient().onParaInfosReceived(infos);
+        context.getIntpEventClient().onParaInfosReceived(context.getExecutionIdentity(), infos);
       } catch (Exception e) {
         LOGGER.error("Fail to extract flink url", e);
       }

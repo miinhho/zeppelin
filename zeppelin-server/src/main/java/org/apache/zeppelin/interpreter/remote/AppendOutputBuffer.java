@@ -17,41 +17,26 @@
 
 package org.apache.zeppelin.interpreter.remote;
 
-/**
- * This element stores the buffered
- * append-data of paragraph's output.
- */
-public class AppendOutputBuffer {
+import org.apache.zeppelin.interpreter.InterpreterProcessRegistry.Execution;
 
-  private String noteId;
-  private String paragraphId;
-  private int index;
-  private String executionOwner;
-  private String data;
+/** A buffered append retains the exact execution that produced it. */
+public final class AppendOutputBuffer {
+  private final Execution execution;
+  private final int index;
+  private final String data;
 
-  public AppendOutputBuffer(String noteId, String paragraphId, int index, String executionOwner,
-                            String data) {
-    this.noteId = noteId;
-    this.paragraphId = paragraphId;
+  public AppendOutputBuffer(Execution execution, int index, String data) {
+    this.execution = execution;
     this.index = index;
-    this.executionOwner = executionOwner;
     this.data = data;
   }
 
-  public String getNoteId() {
-    return noteId;
-  }
-
-  public String getParagraphId() {
-    return paragraphId;
+  public Execution getExecution() {
+    return execution;
   }
 
   public int getIndex() {
     return index;
-  }
-
-  public String getExecutionOwner() {
-    return executionOwner;
   }
 
   public String getData() {

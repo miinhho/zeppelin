@@ -303,7 +303,6 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
       k8sProperties.put("zeppelin.k8s.interpreter.user", userLabel);
     }
     k8sProperties.put("zeppelin.k8s.interpreter.namespace", getInterpreterNamespace());
-    k8sProperties.put("zeppelin.k8s.interpreter.pod.name", getPodName());
     k8sProperties.put("zeppelin.k8s.interpreter.serviceAccount", getServiceAccount());
     k8sProperties.put("zeppelin.k8s.interpreter.container.name", interpreterGroupName.toLowerCase());
     k8sProperties.put("zeppelin.k8s.interpreter.container.image", containerImage);
@@ -398,6 +397,9 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
 
     // interpreter properties overrides the values
     k8sProperties.putAll(Maps.fromProperties(properties));
+    // Process identity must not be overridden by interpreter settings.
+    k8sProperties.put("zeppelin.k8s.interpreter.pod.name", getPodName());
+    k8sProperties.put("zeppelin.k8s.interpreter.registration.id", getRegistrationId());
     return k8sProperties;
   }
 

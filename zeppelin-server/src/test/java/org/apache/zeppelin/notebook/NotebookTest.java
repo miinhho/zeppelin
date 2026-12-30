@@ -46,6 +46,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.quartz.SchedulerException;
 import org.slf4j.Logger;
@@ -77,6 +78,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.Mockito.mock;
@@ -478,38 +480,23 @@ class NotebookTest extends AbstractInterpreterTest implements ParagraphJobListen
 
   @Test
   void testRemoveNote() throws IOException, InterruptedException {
-    try {
-      LOGGER.info("--------------- Test testRemoveNote ---------------");
-      // create a note and a paragraph
-      String noteId = notebook.createNote("note1", anonymous);
-      int mock1ProcessNum = interpreterSettingManager.getByName("mock1").getAllInterpreterGroups().size();
-      Paragraph p = notebook.processNote(noteId,
-        note -> {
-          return note.addNewParagraph(AuthenticationInfo.ANONYMOUS);
-        });
-      Map<String, Object> config = new HashMap<>();
-      p.setConfig(config);
-      p.setText("%mock1 sleep 100000");
-      p.execute(false);
-      // wait until it is running
-      while (!p.isRunning()) {
-        try {
-          Thread.sleep(1000);
-        } catch (InterruptedException e) {
-          e.printStackTrace();
-        }
+    String noteId = notebook.createNote("note1", anonymous);
+    InterpreterSetting setting = interpreterSettingManager.getByName("mock1");
+    setting.getOption().setPerNote(InterpreterOption.ISOLATED);
+    Paragraph p = notebook.processNote(noteId, note -> note.addNewParagraph(anonymous));
+    p.setText("%mock1 sleep 100000");
+    CountDownLatch running = new CountDownLatch(1);
+    afterStatusChangedListener = (job, before, after) -> {
+      if (job == p && after == Status.RUNNING) {
+        running.countDown();
       }
-      assertEquals(mock1ProcessNum + 1, interpreterSettingManager.getByName("mock1").getAllInterpreterGroups().size());
-      LOGGER.info("--------------- Finish Test testRemoveNote ---------------");
-      notebook.removeNote(noteId, anonymous);
-      // stop interpreter process is async, so we wait for 5 seconds here.
-      Thread.sleep(5 * 1000);
-      assertEquals(mock1ProcessNum, interpreterSettingManager.getByName("mock1").getAllInterpreterGroups().size());
-
-      LOGGER.info("--------------- Finish Test testRemoveNote ---------------");
-    } catch (Exception e) {
-      e.printStackTrace();
-    }
+    };
+    assertTrue(p.execute(false));
+    assertTrue(running.await(30, TimeUnit.SECONDS));
+    ExecutionContext context = new ExecutionContext(anonymous.getUser(), noteId, "mock1");
+    assertNotNull(setting.getInterpreterGroup(context));
+    notebook.removeNote(noteId, anonymous);
+    assertNull(setting.getInterpreterGroup(context));
   }
 
   @Test
@@ -556,6 +543,132 @@ class NotebookTest extends AbstractInterpreterTest implements ParagraphJobListen
         return null;
       });
     notebook.removeNote(noteId, anonymous);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+      "shared, shared, false", "scoped, shared, false", "isolated, shared, false",
+      "shared, scoped, true", "scoped, scoped, true", "isolated, scoped, true",
+      "shared, isolated, true", "scoped, isolated, true", "isolated, isolated, true"
+  })
+  void removingNoteRespectsInterpreterScope(String perUser, String perNote, boolean close)
+      throws Exception {
+    String noteId = notebook.createNote("removed", anonymous);
+    String otherId = notebook.createNote("kept", anonymous);
+    InterpreterSetting setting = interpreterSettingManager.getByName("mock1");
+    setting.setOption(new InterpreterOption(perUser, perNote));
+    var alice = (RemoteInterpreter) setting.getDefaultInterpreter("alice", noteId);
+    var bob = (RemoteInterpreter) setting.getDefaultInterpreter("bob", noteId);
+    var otherAlice = setting.getDefaultInterpreter("alice", otherId);
+    var otherBob = setting.getDefaultInterpreter("bob", otherId);
+    Paragraph paragraph = notebook.processNote(noteId, note -> note.addNewParagraph(anonymous));
+    paragraph.setInterpreter(alice);
+    // Bob's binding is no longer on the paragraph, as after a note reload.
+
+    notebook.removeNote(noteId, anonymous);
+
+    for (RemoteInterpreter bound : List.of(alice, bob)) {
+      var group = bound.getInterpreterGroup();
+      if (close) {
+        assertNull(group.get(bound.getSessionId()));
+      } else {
+        assertTrue(group.get(bound.getSessionId()).contains(bound));
+      }
+      if (InterpreterOption.ISOLATED.equals(perNote)) {
+        assertNull(interpreterSettingManager.getInterpreterGroupById(group.getId()));
+      }
+    }
+    assertSame(otherAlice, setting.getDefaultInterpreter("alice", otherId));
+    assertSame(otherBob, setting.getDefaultInterpreter("bob", otherId));
+    notebook.removeNote(otherId, anonymous);
+  }
+
+  @Test
+  void removingNotePreservesExistingProcessEvenWithNoteScope() throws Exception {
+    String noteId = notebook.createNote("existing", anonymous);
+    InterpreterSetting setting = interpreterSettingManager.getByName("mock1");
+    setting.setOption(new InterpreterOption(InterpreterOption.SHARED, InterpreterOption.SCOPED));
+    setting.getOption().setExistingProcess(true);
+    var context = new ExecutionContext("alice", noteId, "mock1");
+    var existing = setting.getDefaultInterpreter(context);
+    notebook.processNote(noteId, note -> note.addNewParagraph(anonymous)).setInterpreter(existing);
+    notebook.removeNote(noteId, anonymous);
+    assertSame(existing, setting.getDefaultInterpreter(context));
+  }
+
+  @Test
+  void removingUnboundNoteClearsOnlyItsStateAcrossUserGroups() throws Exception {
+    String noteId = notebook.createNote("removed", anonymous);
+    String otherId = notebook.createNote("kept", anonymous);
+    InterpreterSetting setting = interpreterSettingManager.getByName("mock1");
+    setting.getOption().setPerUser(InterpreterOption.ISOLATED);
+    var group = setting.getDefaultInterpreter("alice", otherId).getInterpreterGroup();
+    var registry = group.getAngularObjectRegistry();
+    registry.add("value", 1, noteId, null);
+    registry.add("value", 2, noteId, "old-paragraph");
+    registry.add("value", 3, otherId, null);
+    registry.add("value", 4, null, null);
+    var pool = new LocalResourcePool(group.getId());
+    group.setResourcePool(pool);
+    pool.put(noteId, "old-paragraph", "value", 1);
+    pool.put(otherId, "other-paragraph", "value", 2);
+    var unused = interpreterSettingManager.getByName("mock2");
+    notebook.processNote(noteId, note -> note.addNewParagraph(anonymous)).setText("%mock2 unused");
+    assertTrue(unused.getAllInterpreterGroups().isEmpty());
+
+    notebook.removeNote(noteId, anonymous);
+
+    assertNull(registry.get("value", noteId, null));
+    assertNull(registry.get("value", noteId, "old-paragraph"));
+    assertNotNull(registry.get("value", otherId, null));
+    assertNotNull(registry.get("value", null, null));
+    assertNull(pool.get(noteId, "old-paragraph", "value"));
+    assertNotNull(pool.get(otherId, "other-paragraph", "value"));
+    assertTrue(unused.getAllInterpreterGroups().isEmpty());
+    notebook.removeNote(otherId, anonymous);
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"shared", "scoped", "isolated"})
+  void ordinaryNoteDeletionDoesNotStopExplicitSession(String perNote) throws Exception {
+    String noteId = notebook.createNote("session", anonymous);
+    InterpreterSetting setting = interpreterSettingManager.getByName("mock1");
+    setting.getOption().setPerNote(perNote);
+    var context = new ExecutionContext(anonymous.getUser(), noteId, "mock1");
+    var shared = setting.getDefaultInterpreter(context);
+    context.setInterpreterGroupId("explicit-session");
+    var bound = setting.getDefaultInterpreter(context);
+    notebook.processNote(noteId, note -> note.addNewParagraph(anonymous)).setInterpreter(bound);
+    notebook.removeNote(noteId, anonymous);
+    assertSame(bound, setting.getDefaultInterpreter(context));
+    context.setInterpreterGroupId(null);
+    if (InterpreterOption.SHARED.equals(perNote)) {
+      assertSame(shared, setting.getDefaultInterpreter(context));
+    } else {
+      assertNull(setting.getInterpreterGroup(context));
+    }
+  }
+
+  @Test
+  void runAllDoesNotRedirectAnotherNotesSharedScheduler() throws Exception {
+    String noteId = notebook.createNote("run-all", anonymous);
+    String otherId = notebook.createNote("individual", anonymous);
+    InterpreterSetting setting = interpreterSettingManager.getByName("mock1");
+    var other = setting.getDefaultInterpreter(anonymous.getUser(), otherId);
+    var scheduler = other.getScheduler();
+    try {
+      Note note = notebook.processNote(noteId, n -> n);
+      Paragraph paragraph = note.addNewParagraph(anonymous);
+      paragraph.setText("%mock1 run-all");
+      note.runAll(anonymous, true, false, new HashMap<>());
+      assertEquals("repl1: run-all", paragraph.getReturn().message().get(0).getData());
+      assertEquals(Status.FINISHED, paragraph.getStatus());
+      assertSame(other, paragraph.getInterpreter());
+      assertSame(scheduler, other.getScheduler());
+    } finally {
+      notebook.removeNote(noteId, anonymous);
+      notebook.removeNote(otherId, anonymous);
+    }
   }
 
   @Test

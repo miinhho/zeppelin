@@ -328,7 +328,7 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     vargs.add("-r");
     vargs.add(zConf.getInterpreterPortRange() + "");
     vargs.add("-i");
-    vargs.add(launchContext.getInterpreterGroupId());
+    vargs.add(getRegistrationId());
     vargs.add("-l");
     vargs.add(ApplicationConstants.Environment.PWD.$() + "/zeppelin/" +
             ZeppelinConfiguration.ConfVars.ZEPPELIN_INTERPRETER_LOCALREPO.getStringValue()

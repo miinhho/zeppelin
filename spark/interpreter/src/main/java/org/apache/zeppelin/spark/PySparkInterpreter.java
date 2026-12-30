@@ -145,7 +145,9 @@ public class PySparkInterpreter extends PythonInterpreter {
     String jobGroup = Utils.buildJobGroupId(context);
     String jobDesc = Utils.buildJobDesc(context);
     callPython(new PythonInterpretRequest(
-        String.format("if 'sc' in locals():\n\tsc.setJobGroup('%s', '%s')", jobGroup, jobDesc),
+        String.format("if 'sc' in locals():\n\tsc.setJobGroup('%s', '%s')"
+            + "\n\tsc.setLocalProperty('%s', '%s')",
+            jobGroup, jobDesc, SparkUtils.EXECUTION_ID, context.getExecutionId()),
         false, false));
 
     String pool = "None";

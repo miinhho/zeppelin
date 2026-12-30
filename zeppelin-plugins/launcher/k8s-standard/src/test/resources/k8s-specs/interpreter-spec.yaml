@@ -57,7 +57,7 @@ spec:
       - "-p"
       - "{{zeppelin.k8s.server.rpc.portRange}}"
       - "-i"
-      - "{{zeppelin.k8s.interpreter.group.id}}"
+      - "{{zeppelin.k8s.interpreter.registration.id}}"
       - "-l"
       - "{{zeppelin.k8s.interpreter.localRepo}}/{{zeppelin.k8s.interpreter.setting.name}}"
       - "-g"

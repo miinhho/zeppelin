@@ -33,6 +33,10 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.UUID;
+import java.util.List;
+import org.apache.zeppelin.interpreter.thrift.RecoveredExecution;
+import org.apache.zeppelin.interpreter.Constants;
 
 /**
  * Abstract class for interpreter process
@@ -45,6 +49,27 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
   protected String intpEventServerHost;
   protected int intpEventServerPort;
   private PooledRemoteClient<Client> remoteClient;
+  private final String registrationId = UUID.randomUUID().toString();
+  private List<RecoveredExecution> recoveredExecutions;
+
+  public List<RecoveredExecution> recoveredExecutions() {
+    return recoveredExecutions == null ? Collections.emptyList() : recoveredExecutions;
+  }
+
+  public void activateRecovery() {
+    if (recoveredExecutions != null) {
+      remoteClient.callRemoteFunction(client -> {
+        client.reconnect(intpEventServerHost, intpEventServerPort, registrationId);
+        return null;
+      });
+      recoveredExecutions = null;
+    }
+  }
+
+  public final String getRegistrationId() {
+    return registrationId;
+  }
+
   private final long startTimeMs;
   private final String startTime;
 
@@ -113,6 +138,10 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
     });
   }
 
+  <R> R interpretOnce(PooledRemoteClient.RemoteFunction<R, Client> func) {
+    return remoteClient.callOnce(func);
+  }
+
   public <R> R callRemoteFunction(PooledRemoteClient.RemoteFunction<R, Client> func) {
     return remoteClient.callRemoteFunction(func);
   }
@@ -130,6 +159,8 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
   public void init(ZeppelinConfiguration zConf, Map<String, String> overrides) {
     Map<String, String> properties = new HashMap<>(zConf.getCompleteConfiguration());
     properties.putAll(overrides);
+    properties.put(Constants.LOGICAL_GROUP_ID, getInterpreterGroupId());
+    properties.put(Constants.PROCESS_REGISTRATION_ID, registrationId);
     callRemoteFunction(client -> {
       client.init(properties);
       return null;
@@ -139,10 +170,8 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
   @Override
   public boolean recover() {
     try {
-      remoteClient.callRemoteFunction(client -> {
-        client.reconnect(intpEventServerHost, intpEventServerPort);
-        return null;
-      });
+      // Don't switch the child's callback endpoint until the group has installed its owners.
+      recoveredExecutions = remoteClient.callRemoteFunction(Client::getRetainedExecutions);
       return true;
     } catch (Exception e) {
       LOGGER.error("Fail to recover remote interpreter process: {}" , e.getMessage());

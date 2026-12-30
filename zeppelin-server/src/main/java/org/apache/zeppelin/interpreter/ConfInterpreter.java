@@ -19,6 +19,7 @@ package org.apache.zeppelin.interpreter;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterUtils;
+import org.apache.zeppelin.scheduler.Scheduler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,6 +49,11 @@ public class ConfInterpreter extends Interpreter {
     this.sessionId = sessionId;
     this.interpreterGroupId = interpreterGroupId;
     this.interpreterSetting = interpreterSetting;
+  }
+
+  @Override
+  public Scheduler getScheduler() {
+    return ((ManagedInterpreterGroup) getInterpreterGroup()).getOrCreateConfigScheduler(this);
   }
 
   @Override

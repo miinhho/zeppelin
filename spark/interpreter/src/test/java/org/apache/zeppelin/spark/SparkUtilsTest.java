@@ -20,6 +20,7 @@ package org.apache.zeppelin.spark;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -29,6 +30,7 @@ import java.util.Map;
 import java.util.Properties;
 import org.apache.hadoop.util.VersionInfo;
 import org.apache.zeppelin.interpreter.InterpreterContext;
+import org.apache.zeppelin.interpreter.thrift.ExecutionIdentity;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -86,10 +88,12 @@ class SparkUtilsTest {
     void runUnderLocalTest() {
       Properties properties = new Properties();
       properties.setProperty("spark.jobGroup.id", "zeppelin|user1|noteId|paragraphId");
+      properties.setProperty(SparkUtils.EXECUTION_ID, "job-execution");
       sparkUtils.buildSparkJobUrl("local", "http://sparkurl", 0, properties, mockContext);
       @SuppressWarnings("unchecked")
       ArgumentCaptor<Map<String, String>> argument = ArgumentCaptor.forClass(HashMap.class);
-      verify(mockIntpEventClient).onParaInfosReceived(argument.capture());
+      verify(mockIntpEventClient).onParaInfosReceived(
+          eq(new ExecutionIdentity("noteId", "paragraphId", "job-execution")), argument.capture());
       Map<String, String> mapValue = argument.getValue();
       assertTrue(mapValue.keySet().contains("jobUrl"));
       assertTrue(mapValue.get("jobUrl").contains("/jobs/job?id="));
@@ -99,10 +103,12 @@ class SparkUtilsTest {
     void runUnderYarnTest() {
       Properties properties = new Properties();
       properties.setProperty("spark.jobGroup.id", "zeppelin|user1|noteId|paragraphId");
+      properties.setProperty(SparkUtils.EXECUTION_ID, "job-execution");
       sparkUtils.buildSparkJobUrl("yarn", "http://sparkurl", 0, properties, mockContext);
       @SuppressWarnings("unchecked")
       ArgumentCaptor<Map<String, String>> argument = ArgumentCaptor.forClass(HashMap.class);
-      verify(mockIntpEventClient).onParaInfosReceived(argument.capture());
+      verify(mockIntpEventClient).onParaInfosReceived(
+          eq(new ExecutionIdentity("noteId", "paragraphId", "job-execution")), argument.capture());
       Map<String, String> mapValue = argument.getValue();
       assertTrue(mapValue.keySet().contains("jobUrl"));
 

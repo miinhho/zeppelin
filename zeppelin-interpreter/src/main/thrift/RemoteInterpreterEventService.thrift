@@ -22,8 +22,20 @@ namespace java org.apache.zeppelin.interpreter.thrift
 
 struct RegisterInfo {
   1: string host,
-  2: i32 port
-  3: string interpreterGroupId
+  2: i32 port,
+  3: string registrationId
+}
+
+struct ProcessIdentity {
+  1: required string interpreterGroupId,
+  2: required string registrationId
+}
+
+// Identifies the originating execution, not the user or the target of runParagraphs.
+struct ExecutionIdentity {
+  1: required string noteId,
+  2: required string paragraphId,
+  3: required string executionId
 }
 
 struct WebUrlInfo {
@@ -87,30 +99,31 @@ exception ServiceException{
 
 service RemoteInterpreterEventService {
   void registerInterpreterProcess(1: RegisterInfo registerInfo) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
-  void unRegisterInterpreterProcess(1: string intpGroupId) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
+  // Pass the registration ID of the current attachment, including after recovery.
+  void unRegisterInterpreterProcess(1: string registrationId) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
 
-  void appendOutput(1: OutputAppendEvent event) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
-  void updateOutput(1: OutputUpdateEvent event) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
-  void updateAllOutput(1: OutputUpdateAllEvent event) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
+  void appendOutput(1: ProcessIdentity process, 2: ExecutionIdentity execution, 3: OutputAppendEvent event) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
+  void updateOutput(1: ProcessIdentity process, 2: ExecutionIdentity execution, 3: OutputUpdateEvent event) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
+  void updateAllOutput(1: ProcessIdentity process, 2: ExecutionIdentity execution, 3: OutputUpdateAllEvent event) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
 
-  void checkpointOutput(1: string noteId, 2: string paragraphId) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
+  void checkpointOutput(1: ProcessIdentity process, 2: ExecutionIdentity execution) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
+  void runParagraphs(1: ProcessIdentity process, 2: ExecutionIdentity execution, 3: RunParagraphsEvent event) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
 
-  void runParagraphs(1: RunParagraphsEvent event) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
+  void addAngularObject(1: ProcessIdentity process, 2: string json) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
+  void updateAngularObject(1: ProcessIdentity process, 2: string json) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
+  void removeAngularObject(1: ProcessIdentity process, 2: string noteId, 3: string paragraphId, 4: string name) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
 
-  void addAngularObject(1: string intpGroupId, 2: string json) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
-  void updateAngularObject(1: string intpGroupId, 2: string json) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
-  void removeAngularObject(1: string intpGroupId, 2: string noteId, 3: string paragraphId, 4: string name) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
+  void sendWebUrl(1: ProcessIdentity process, 2: WebUrlInfo weburlInfo) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
+  void sendParagraphInfo(1: ProcessIdentity process, 2: ExecutionIdentity execution, 3: string json) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
+  void updateParagraphConfig(1: ProcessIdentity process, 2: ExecutionIdentity execution, 3: map<string, string> config) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
 
-  void sendWebUrl(1: WebUrlInfo weburlInfo) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
-  void sendParagraphInfo(1: string intpGroupId, 2: string json) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
-  void updateParagraphConfig(1: string noteId, 2: string paragraphId, 3: map<string, string> config) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
+  list<string> getAllResources(1: ProcessIdentity process) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
+  binary getResource(1: ProcessIdentity process, 2: string resourceIdJson) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
+  binary invokeMethod(1: ProcessIdentity process, 2: string invokeMethodJson) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
 
-  list<string> getAllResources(1: string intpGroupId) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
-  binary getResource(1: string resourceIdJson) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
-  binary invokeMethod(1: string intpGroupId, 2: string invokeMethodJson) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
+  list<ParagraphInfo> getParagraphList(1: ProcessIdentity process, 2: string user, 3: string noteId) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
 
-  list<ParagraphInfo> getParagraphList(1: string user, 2: string noteId) throws (1: RemoteInterpreterService.InterpreterRPCException ex);
-
+  // Bootstrap downloads precede interpreter registration.
   list<LibraryMetadata> getAllLibraryMetadatas(1: string intpSettingName);
   binary getLibrary(1: string intpSettingName, 2: string libraryName);
 }

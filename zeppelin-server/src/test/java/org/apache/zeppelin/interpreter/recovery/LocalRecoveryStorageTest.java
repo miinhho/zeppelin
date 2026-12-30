@@ -18,8 +18,7 @@
 
 package org.apache.zeppelin.interpreter.recovery;
 
-import com.google.common.io.Files;
-import org.apache.commons.io.FileUtils;
+import org.junit.jupiter.api.io.TempDir;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.AbstractInterpreterTest;
 import org.apache.zeppelin.interpreter.Interpreter;
@@ -37,9 +36,17 @@ import java.io.File;
 import java.io.IOException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import org.apache.zeppelin.interpreter.InterpreterSettingManager;
+import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcessListener;
+import org.apache.zeppelin.display.AngularObjectRegistryListener;
+import static org.mockito.Mockito.mock;
+import static org.junit.jupiter.api.Assertions.assertSame;
 
 class LocalRecoveryStorageTest extends AbstractInterpreterTest {
-  private File recoveryDir = null;
+  @TempDir
+  File recoveryDir;
   private String note1Id;
   private String note2Id;
 
@@ -48,7 +55,6 @@ class LocalRecoveryStorageTest extends AbstractInterpreterTest {
   public void setUp() throws Exception {
     System.setProperty(ZeppelinConfiguration.ConfVars.ZEPPELIN_RECOVERY_STORAGE_CLASS.getVarName(),
             LocalRecoveryStorage.class.getName());
-    recoveryDir = Files.createTempDir();
     System.setProperty(ZeppelinConfiguration.ConfVars.ZEPPELIN_RECOVERY_DIR.getVarName(), recoveryDir.getAbsolutePath());
     super.setUp();
 
@@ -61,7 +67,7 @@ class LocalRecoveryStorageTest extends AbstractInterpreterTest {
   @AfterEach
   public void tearDown() throws Exception {
     super.tearDown();
-    FileUtils.deleteDirectory(recoveryDir);
+    System.clearProperty(ZeppelinConfiguration.ConfVars.ZEPPELIN_RECOVERY_DIR.getVarName());
     System.clearProperty(ZeppelinConfiguration.ConfVars.ZEPPELIN_RECOVERY_STORAGE_CLASS.getVarName());
   }
 
@@ -79,6 +85,29 @@ class LocalRecoveryStorageTest extends AbstractInterpreterTest {
     remoteInterpreter1.interpret("hello", context1);
 
     assertEquals(1, interpreterSettingManager.getRecoveryStorage().restore().size());
+    String groupId = remoteInterpreter1.getInterpreterGroup().getId();
+    var original = remoteInterpreter1.getOrCreateInterpreterProcess();
+    InterpreterSettingManager restarted = new InterpreterSettingManager(zConf,
+        mock(AngularObjectRegistryListener.class), mock(RemoteInterpreterProcessListener.class),
+        storage, pluginManager);
+    try {
+      restarted.setNotebook(notebook);
+      InterpreterSetting recoveredSetting = restarted.getByName("test");
+      recoveredSetting.getOption().setPerUser(InterpreterOption.SHARED);
+      RemoteInterpreter proxy = (RemoteInterpreter) recoveredSetting.getDefaultInterpreter("user1", note1Id);
+      assertEquals("hello", proxy.interpret("hello", context1).message().get(0).getData());
+      var restored = proxy.getOrCreateInterpreterProcess();
+      assertEquals(original.getPort(), restored.getPort());
+      assertNotEquals(original.getRegistrationId(), restored.getRegistrationId());
+      assertNull(restarted.getRecoveryStorage().claimInterpreterClient(groupId));
+      restarted.getInterpreterEventServer().unRegisterInterpreterProcess(original.getRegistrationId());
+      assertSame(proxy.getInterpreterGroup(), restarted.getInterpreterGroupById(groupId));
+      restarted.getInterpreterEventServer().unRegisterInterpreterProcess(restored.getRegistrationId());
+      assertNull(restarted.getInterpreterGroupById(groupId));
+    } finally {
+      restarted.close();
+      restarted.getInterpreterEventServer().stop();
+    }
 
     interpreterSetting.close();
     assertEquals(0, interpreterSettingManager.getRecoveryStorage().restore().size());

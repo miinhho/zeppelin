@@ -29,7 +29,19 @@ struct RemoteInterpreterContext {
   8: string config,   // json serialized config
   9: string gui,      // json serialized gui
   10: string noteGui,      // json serialized note gui
-  11: map<string, string> localProperties
+  11: map<string, string> localProperties,
+  12: string executionId,
+  13: bool personalized
+}
+
+struct RecoveredExecution {
+  1: string noteId,
+  2: string paragraphId,
+  3: string executionId,
+  4: string sessionId,
+  5: string className,
+  6: string owner,
+  7: bool personalized
 }
 
 struct RemoteInterpreterResultMessage {
@@ -89,7 +101,8 @@ service RemoteInterpreterService {
   void init(1: map<string, string> properties) throws (1: InterpreterRPCException ex);
   void open(1: string sessionId, 2: string className) throws (1: InterpreterRPCException ex);
   void close(1: string sessionId, 2: string className) throws (1: InterpreterRPCException ex);
-  void reconnect(1: string host, 2: i32 port) throws (1: InterpreterRPCException ex);
+  list<RecoveredExecution> getRetainedExecutions() throws (1: InterpreterRPCException ex);
+  void reconnect(1: string host, 2: i32 port, 3: string registrationId) throws (1: InterpreterRPCException ex);
   RemoteInterpreterResult interpret(1: string sessionId, 2: string className, 3: string st, 4: RemoteInterpreterContext interpreterContext) throws (1: InterpreterRPCException ex);
   void cancel(1: string sessionId, 2: string className, 3: RemoteInterpreterContext interpreterContext) throws (1: InterpreterRPCException ex);
   i32 getProgress(1: string sessionId, 2: string className, 3: RemoteInterpreterContext interpreterContext) throws (1: InterpreterRPCException ex);

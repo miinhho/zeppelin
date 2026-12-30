@@ -31,6 +31,7 @@ import java.net.URL;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ExecutorService;
@@ -89,6 +90,8 @@ class K8sRemoteInterpreterProcessTest {
     // given
     Properties properties = new Properties();
     properties.put("my.key1", "v1");
+    properties.put("zeppelin.k8s.interpreter.registration.id", "stale");
+    properties.put("zeppelin.k8s.interpreter.pod.name", "stale");
     Map<String, String> envs = new HashMap<>();
     envs.put("MY_ENV1", "V1");
 
@@ -120,6 +123,7 @@ class K8sRemoteInterpreterProcessTest {
     assertEquals("sh", p.get("zeppelin.k8s.interpreter.container.name"));
     assertEquals("interpreter-container:1.0", p.get("zeppelin.k8s.interpreter.container.image"));
     assertEquals("shared_process", p.get("zeppelin.k8s.interpreter.group.id"));
+    assertEquals(intp.getRegistrationId(), p.get("zeppelin.k8s.interpreter.registration.id"));
     assertEquals("sh", p.get("zeppelin.k8s.interpreter.group.name"));
     assertEquals("shell", p.get("zeppelin.k8s.interpreter.setting.name"));
     assertTrue(p.containsKey("zeppelin.k8s.interpreter.localRepo"));
@@ -447,6 +451,10 @@ class K8sRemoteInterpreterProcessTest {
     intp.start("TestUser");
     // then
     assertEquals("Running", intp.getPodPhase());
+    Pod pod = client.pods().inNamespace(intp.getInterpreterNamespace()).withName(intp.getPodName()).get();
+    assertEquals("shared_process", pod.getMetadata().getLabels().get("interpreterGroupId"));
+    List<String> args = pod.getSpec().getContainers().get(0).getArgs();
+    assertEquals(intp.getRegistrationId(), args.get(args.indexOf("-i") + 1));
   }
 
   @Test

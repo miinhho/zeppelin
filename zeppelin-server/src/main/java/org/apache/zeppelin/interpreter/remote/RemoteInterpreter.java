@@ -38,9 +38,7 @@ import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterResult;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterResultMessage;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterService.Client;
 import org.apache.zeppelin.scheduler.Job;
-import org.apache.zeppelin.scheduler.RemoteScheduler;
 import org.apache.zeppelin.scheduler.Scheduler;
-import org.apache.zeppelin.scheduler.SchedulerFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -220,9 +218,10 @@ public class RemoteInterpreter extends Interpreter {
       return new InterpreterResult(InterpreterResult.Code.ERROR,
               "Interpreter process is not running\n" + interpreterProcess.getErrorMessage());
     }
-    return interpreterProcess.callRemoteFunction(client -> {
-          RemoteInterpreterResult remoteResult = client.interpret(
-              sessionId, className, st, convert(context));
+    RemoteInterpreterContext request = convert(context);
+    request.setExecutionId(getInterpreterGroup().beginExecution(this, context));
+    return interpreterProcess.interpretOnce(client -> {
+          RemoteInterpreterResult remoteResult = client.interpret(sessionId, className, st, request);
           Map<String, Object> remoteConfig = (Map<String, Object>) GSON.fromJson(
               remoteResult.getConfig(), new TypeToken<Map<String, Object>>() {
               }.getType());
@@ -355,23 +354,7 @@ public class RemoteInterpreter extends Interpreter {
 
   @Override
   public Scheduler getScheduler() {
-    // one session own one Scheduler, so that when one session is closed, all the jobs/paragraphs
-    // running under the scheduler of this session will be aborted.
-    String executionMode = getProperty(".execution.mode", "paragraph");
-    if (executionMode.equals("paragraph")) {
-      String name = RemoteInterpreter.class.getSimpleName() + "-" + getInterpreterGroup().getId()
-          + "-" + sessionId;
-      Scheduler s = new RemoteScheduler(name, this);
-      return SchedulerFactory.singleton().createOrGetScheduler(s);
-    } else if (executionMode.equals("note")) {
-      String noteId = getProperty(".noteId");
-      String name = RemoteInterpreter.class.getSimpleName() + "-" + noteId;
-      Scheduler s = new RemoteScheduler(name, this);
-      return SchedulerFactory.singleton().createOrGetScheduler(s);
-    } else {
-      throw new RuntimeException("Invalid execution mode: " + executionMode);
-    }
-
+    return getInterpreterGroup().getOrCreateScheduler(this);
   }
 
   private RemoteInterpreterContext convert(InterpreterContext ic) {
@@ -379,7 +362,8 @@ public class RemoteInterpreter extends Interpreter {
         ic.getReplName(), ic.getParagraphTitle(), ic.getParagraphText(),
         GSON.toJson(ic.getAuthenticationInfo()), GSON.toJson(ic.getConfig()), ic.getGui().toJson(),
         GSON.toJson(ic.getNoteGui()),
-        ic.getLocalProperties());
+        ic.getLocalProperties(), getInterpreterGroup().currentExecutionId(sessionId, ic),
+        ic.isPersonalized());
   }
 
   private InterpreterResult convert(RemoteInterpreterResult result) {
