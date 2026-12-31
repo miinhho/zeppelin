@@ -37,23 +37,19 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
 import java.util.ArrayList;
 import java.util.List;
-import org.apache.zeppelin.interpreter.InterpreterProcessRegistry.Execution;
-import org.apache.zeppelin.interpreter.OutputExecutions;
 
 class AppendOutputRunnerTest {
-  private final OutputExecutions runs = new OutputExecutions();
-
   @Test
   void batchesAdjacentAppendsAndHandlesEmptyBatches() {
     RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
     AppendOutputRunner runner = new AppendOutputRunner(listener);
     List<AppendOutputBuffer> batch = new ArrayList<>();
-    batch.add(new AppendOutputBuffer(runs.get("note", "para"), 0, "a"));
-    batch.add(new AppendOutputBuffer(runs.get("note", "para"), 0, "b"));
+    batch.add(new AppendOutputBuffer("note", "para", 0, null, "a"));
+    batch.add(new AppendOutputBuffer("note", "para", 0, null, "b"));
     verifyNoInteractions(listener);
     runner.run(batch);
     batch.clear();
-    batch.add(new AppendOutputBuffer(runs.get("note", "para"), 0, "c"));
+    batch.add(new AppendOutputBuffer("note", "para", 0, null, "c"));
     runner.run(batch);
     batch.clear();
     runner.run(batch);
@@ -68,11 +64,11 @@ class AppendOutputRunnerTest {
     RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
     AppendOutputRunner runner = new AppendOutputRunner(listener);
     List<AppendOutputBuffer> batch = new ArrayList<>();
-    batch.add(new AppendOutputBuffer(runs.get("note:1", "p:1"), 0, "first"));
-    batch.add(new AppendOutputBuffer(runs.get("note:1", "p:2"), 0, "second"));
-    batch.add(new AppendOutputBuffer(runs.get("note:1", "p:1"), 1, "third"));
-    batch.add(new AppendOutputBuffer(runs.get("note:2", "p:1"), 1, "fourth"));
-    batch.add(new AppendOutputBuffer(runs.get("note:1", "p:1"), 0, "fifth"));
+    batch.add(new AppendOutputBuffer("note:1", "p:1", 0, null, "first"));
+    batch.add(new AppendOutputBuffer("note:1", "p:2", 0, null, "second"));
+    batch.add(new AppendOutputBuffer("note:1", "p:1", 1, null, "third"));
+    batch.add(new AppendOutputBuffer("note:2", "p:1", 1, null, "fourth"));
+    batch.add(new AppendOutputBuffer("note:1", "p:1", 0, null, "fifth"));
     runner.run(batch);
     InOrder order = inOrder(listener);
     order.verify(listener).onParagraphOutputAppend("note:1", "p:1", 0, null, "firstfifth");
@@ -87,11 +83,9 @@ class AppendOutputRunnerTest {
     RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
     AppendOutputRunner runner = new AppendOutputRunner(listener);
     List<AppendOutputBuffer> batch = new ArrayList<>();
-    Execution alice = runs.start("note", "para", "alice");
-    Execution bob = new OutputExecutions().start("note", "para", "bob");
-    batch.add(new AppendOutputBuffer(alice, 0, "a"));
-    batch.add(new AppendOutputBuffer(bob, 0, "b"));
-    batch.add(new AppendOutputBuffer(alice, 0, "c"));
+    batch.add(new AppendOutputBuffer("note", "para", 0, "alice", "a"));
+    batch.add(new AppendOutputBuffer("note", "para", 0, "bob", "b"));
+    batch.add(new AppendOutputBuffer("note", "para", 0, "alice", "c"));
 
     runner.run(batch);
 
@@ -108,8 +102,8 @@ class AppendOutputRunnerTest {
         .onParagraphOutputAppend("note", "gone", 0, null, "bad");
     AppendOutputRunner runner = new AppendOutputRunner(listener);
     List<AppendOutputBuffer> batch = new ArrayList<>();
-    batch.add(new AppendOutputBuffer(runs.get("note", "gone"), 0, "bad"));
-    batch.add(new AppendOutputBuffer(runs.get("note", "present"), 0, "good"));
+    batch.add(new AppendOutputBuffer("note", "gone", 0, null, "bad"));
+    batch.add(new AppendOutputBuffer("note", "present", 0, null, "good"));
     runner.run(batch);
     InOrder order = inOrder(listener);
     order.verify(listener).onParagraphOutputAppend("note", "gone", 0, null, "bad");
@@ -132,7 +126,7 @@ class AppendOutputRunnerTest {
     for (int i = 0; i < 10000; i++) {
       String token = i + "\n";
       expected.append(token);
-      batch.add(new AppendOutputBuffer(runs.get("note", "para"), 0, token));
+      batch.add(new AppendOutputBuffer("note", "para", 0, null, token));
     }
     runner.run(batch);
     assertEquals(List.of(expected.toString()), received);
@@ -145,7 +139,7 @@ class AppendOutputRunnerTest {
     AppendOutputRunner runner = new AppendOutputRunner(listener);
     List<AppendOutputBuffer> batch = new ArrayList<>();
     String output = "a".repeat(size);
-    batch.add(new AppendOutputBuffer(runs.get("note", "para"), 0, output));
+    batch.add(new AppendOutputBuffer("note", "para", 0, null, output));
     List<String> sizeWarnings = new ArrayList<>();
     AppenderSkeleton appender = new AppenderSkeleton() {
       @Override
@@ -191,11 +185,11 @@ class AppendOutputRunnerTest {
     RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
     AppendOutputRunner runner = new AppendOutputRunner(listener);
     List<AppendOutputBuffer> batch = new ArrayList<>();
-    batch.add(new AppendOutputBuffer(runs.get("note", "para"), 0, "discarded"));
+    batch.add(new AppendOutputBuffer("note", "para", 0, null, "discarded"));
     runner.run(batch, () -> false);
     batch.clear();
     verifyNoInteractions(listener);
-    batch.add(new AppendOutputBuffer(runs.get("note", "para"), 0, "new"));
+    batch.add(new AppendOutputBuffer("note", "para", 0, null, "new"));
     runner.run(batch);
     InOrder order = inOrder(listener);
     order.verify(listener).onParagraphOutputAppend("note", "para", 0, null, "new");

@@ -17,7 +17,6 @@
 package org.apache.zeppelin.interpreter.remote;
 
 import com.google.gson.Gson;
-import org.apache.thrift.TException;
 import org.apache.thrift.protocol.TBinaryProtocol;
 import org.apache.thrift.protocol.TProtocol;
 import org.apache.thrift.transport.TSocket;
@@ -26,13 +25,11 @@ import org.apache.zeppelin.display.AngularObject;
 import org.apache.zeppelin.display.AngularObjectRegistryListener;
 import org.apache.zeppelin.interpreter.InterpreterResult;
 import org.apache.zeppelin.interpreter.InterpreterResultMessage;
-import org.apache.zeppelin.interpreter.thrift.ExecutionIdentity;
 import org.apache.zeppelin.interpreter.thrift.LibraryMetadata;
 import org.apache.zeppelin.interpreter.thrift.OutputAppendEvent;
 import org.apache.zeppelin.interpreter.thrift.OutputUpdateAllEvent;
 import org.apache.zeppelin.interpreter.thrift.OutputUpdateEvent;
 import org.apache.zeppelin.interpreter.thrift.ParagraphInfo;
-import org.apache.zeppelin.interpreter.thrift.ProcessIdentity;
 import org.apache.zeppelin.interpreter.thrift.RegisterInfo;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterEventService;
 import org.apache.zeppelin.interpreter.thrift.RunParagraphsEvent;
@@ -53,38 +50,18 @@ import java.util.Map;
 
 /**
  * This class is used to communicate with ZeppelinServer via thrift.
- * Contexts and resource pools keep this client across Zeppelin server restarts.
+ * All the methods are synchronized because thrift client is not thread safe.
  */
 public class RemoteInterpreterEventClient implements ResourcePoolConnector,
     AngularObjectRegistryListener, AutoCloseable {
   private static final Logger LOGGER = LoggerFactory.getLogger(RemoteInterpreterEventClient.class);
   private static final Gson GSON = new Gson();
 
-  // Publish endpoint and identity together; retries must never switch registrations.
-  private volatile Attachment attachment;
-
-  private static final class Attachment {
-    final PooledRemoteClient<RemoteInterpreterEventService.Client> pool;
-    final ProcessIdentity process;
-
-    Attachment(PooledRemoteClient<RemoteInterpreterEventService.Client> pool, ProcessIdentity process) {
-      this.pool = pool;
-      this.process = process;
-    }
-  }
-
-  @FunctionalInterface
-  private interface Event<R> {
-    R send(RemoteInterpreterEventService.Client client, ProcessIdentity process) throws TException;
-  }
+  private PooledRemoteClient<RemoteInterpreterEventService.Client> remoteClient;
+  private String intpGroupId;
 
   public RemoteInterpreterEventClient(String intpEventHost, int intpEventPort, int connectionPoolSize) {
-    attachment = new Attachment(createPool(intpEventHost, intpEventPort, connectionPoolSize), null);
-  }
-
-  private static PooledRemoteClient<RemoteInterpreterEventService.Client> createPool(
-      String intpEventHost, int intpEventPort, int connectionPoolSize) {
-    return new PooledRemoteClient<>(() -> {
+    this.remoteClient = new PooledRemoteClient<>(() -> {
       TSocket transport = new TSocket(intpEventHost, intpEventPort);
       try {
         transport.open();
@@ -96,41 +73,31 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
     }, connectionPoolSize);
   }
 
-  private <R> R send(Event<R> event) {
-    Attachment current = attachment;
-    if (current.process == null) {
-      throw new IllegalStateException("Interpreter process is not registered");
-    }
-    return current.pool.callRemoteFunction(client -> event.send(client, current.process));
+  public <R> R callRemoteFunction(PooledRemoteClient.RemoteFunction<R, RemoteInterpreterEventService.Client> func) {
+    return remoteClient.callRemoteFunction(func);
   }
 
-  void bind(ProcessIdentity process) {
-    attachment = new Attachment(attachment.pool, process);
-  }
-
-  void reconnect(String host, int port, int poolSize, ProcessIdentity process) {
-    Attachment previous = attachment;
-    attachment = new Attachment(createPool(host, port, poolSize), process);
-    previous.pool.close();
+  public void setIntpGroupId(String intpGroupId) {
+    this.intpGroupId = intpGroupId;
   }
 
   public void registerInterpreterProcess(RegisterInfo registerInfo) {
-    attachment.pool.callRemoteFunction(client -> {
+    callRemoteFunction(client -> {
       client.registerInterpreterProcess(registerInfo);
       return null;
     });
   }
 
-  public void unRegisterInterpreterProcess(String registrationId) {
-    attachment.pool.callRemoteFunction(client -> {
-      client.unRegisterInterpreterProcess(registrationId);
+  public void unRegisterInterpreterProcess() {
+    callRemoteFunction(client -> {
+      client.unRegisterInterpreterProcess(intpGroupId);
       return null;
     });
   }
 
   public void sendWebUrlInfo(String webUrl) {
-    send((client, process) -> {
-      client.sendWebUrl(process, new WebUrlInfo(process.getInterpreterGroupId(), webUrl));
+    callRemoteFunction(client -> {
+      client.sendWebUrl(new WebUrlInfo(intpGroupId, webUrl));
       return null;
     });
   }
@@ -143,7 +110,7 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
   @Override
   public ResourceSet getAllResources() {
     try {
-      List<String> resources = send(RemoteInterpreterEventService.Client::getAllResources);
+      List<String> resources = callRemoteFunction(client -> client.getAllResources(intpGroupId));
       ResourceSet resourceSet = new ResourceSet();
       for (String res : resources) {
         RemoteResource resource = RemoteResource.fromJson(res);
@@ -158,21 +125,21 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
   }
 
   public List<ParagraphInfo> getParagraphList(String user, String noteId) {
-    return send((client, process) -> client.getParagraphList(process, user, noteId));
+    return callRemoteFunction(client -> client.getParagraphList(user, noteId));
   }
 
   public List<LibraryMetadata> getAllLibraryMetadatas(String interpreter) {
-    return attachment.pool.callRemoteFunction(client -> client.getAllLibraryMetadatas(interpreter));
+    return callRemoteFunction(client -> client.getAllLibraryMetadatas(interpreter));
   }
 
   public ByteBuffer getLibrary(String interpreter, String libraryName) {
-    return attachment.pool.callRemoteFunction(client -> client.getLibrary(interpreter, libraryName));
+    return callRemoteFunction(client -> client.getLibrary(interpreter, libraryName));
   }
 
   @Override
   public Object readResource(ResourceId resourceId) {
     try {
-      ByteBuffer buffer = send((client, process) -> client.getResource(process, resourceId.toJson()));
+      ByteBuffer buffer = callRemoteFunction(client -> client.getResource(resourceId.toJson()));
       return Resource.deserializeObject(buffer);
     } catch (IOException | ClassNotFoundException e) {
       LOGGER.warn("Fail to readResource: {}", resourceId, e);
@@ -204,7 +171,7 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
             params,
             null);
     try {
-      ByteBuffer buffer = send((client, process) -> client.invokeMethod(process, invokeMethod.toJson()));
+      ByteBuffer buffer = callRemoteFunction(client -> client.invokeMethod(intpGroupId, invokeMethod.toJson()));
       return Resource.deserializeObject(buffer);
     } catch (IOException | ClassNotFoundException e) {
       LOGGER.error("Failed to invoke method", e);
@@ -239,8 +206,7 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
             returnResourceName);
 
     try {
-      ByteBuffer serializedResource =
-          send((client, process) -> client.invokeMethod(process, invokeMethod.toJson()));
+      ByteBuffer serializedResource = callRemoteFunction(client -> client.invokeMethod(intpGroupId, invokeMethod.toJson()));
       Resource deserializedResource = (Resource) Resource.deserializeObject(serializedResource);
       RemoteResource remoteResource = RemoteResource.fromJson(GSON.toJson(deserializedResource));
       remoteResource.setResourcePoolConnector(this);
@@ -253,11 +219,11 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
   }
 
   public void onInterpreterOutputAppend(
-      ExecutionIdentity execution, int outputIndex, String executionOwner, String output) {
+      String noteId, String paragraphId, int outputIndex, String executionOwner, String output) {
     try {
-      send((client, process) -> {
-        client.appendOutput(process, execution, new OutputAppendEvent(
-            execution.getNoteId(), execution.getParagraphId(), outputIndex, output, executionOwner));
+      callRemoteFunction(client -> {
+        client.appendOutput(new OutputAppendEvent(
+                noteId, paragraphId, outputIndex, output, executionOwner));
         return null;
       });
     } catch (Exception e) {
@@ -266,13 +232,12 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
   }
 
   public void onInterpreterOutputUpdate(
-      ExecutionIdentity execution, int outputIndex, String executionOwner,
+      String noteId, String paragraphId, int outputIndex, String executionOwner,
       InterpreterResult.Type type, String output) {
     try {
-      send((client, process) -> {
-        client.updateOutput(process, execution, new OutputUpdateEvent(
-            execution.getNoteId(), execution.getParagraphId(), outputIndex, type.name(), output,
-            executionOwner));
+      callRemoteFunction(client -> {
+        client.updateOutput(new OutputUpdateEvent(
+                noteId, paragraphId, outputIndex, type.name(), output, executionOwner));
         return null;
       });
 
@@ -282,11 +247,12 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
   }
 
   public void onInterpreterOutputUpdateAll(
-      ExecutionIdentity execution, String executionOwner, List<InterpreterResultMessage> messages) {
+      String noteId, String paragraphId, String executionOwner,
+      List<InterpreterResultMessage> messages) {
     try {
-      send((client, process) -> {
-        client.updateAllOutput(process, execution, new OutputUpdateAllEvent(
-            execution.getNoteId(), execution.getParagraphId(), convertToThrift(messages), executionOwner));
+      callRemoteFunction(client -> {
+        client.updateAllOutput(new OutputUpdateAllEvent(
+                noteId, paragraphId, convertToThrift(messages), executionOwner));
         return null;
       });
 
@@ -307,13 +273,15 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
     return thriftMessages;
   }
 
-  public void runParagraphs(ExecutionIdentity execution, String noteId,
-                            List<String> paragraphIds, List<Integer> paragraphIndices) {
+  public void runParagraphs(String noteId,
+                                         List<String> paragraphIds,
+                                         List<Integer> paragraphIndices,
+                                         String curParagraphId) {
     RunParagraphsEvent event =
-        new RunParagraphsEvent(noteId, paragraphIds, paragraphIndices, execution.getParagraphId());
+        new RunParagraphsEvent(noteId, paragraphIds, paragraphIndices, curParagraphId);
     try {
-      send((client, process) -> {
-        client.runParagraphs(process, execution, event);
+      callRemoteFunction(client -> {
+        client.runParagraphs(event);
         return null;
       });
     } catch (Exception e) {
@@ -321,21 +289,22 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
     }
   }
 
-  public void checkpointOutput(ExecutionIdentity execution) {
+  public void checkpointOutput(String noteId, String paragraphId) {
     try {
-      send((client, process) -> {
-        client.checkpointOutput(process, execution);
+      callRemoteFunction(client -> {
+        client.checkpointOutput(noteId, paragraphId);
         return null;
       });
     } catch (Exception e) {
-      LOGGER.warn("Fail to checkpointOutput for {}", execution, e);
+      LOGGER.warn("Fail to checkpointOutput of paragraph: {} of note: {}",
+              paragraphId, noteId, e);
     }
   }
 
-  public void onParaInfosReceived(ExecutionIdentity execution, Map<String, String> infos) {
+  public void onParaInfosReceived(Map<String, String> infos) {
     try {
-      send((client, process) -> {
-        client.sendParagraphInfo(process, execution, GSON.toJson(infos));
+      callRemoteFunction(client -> {
+        client.sendParagraphInfo(intpGroupId, GSON.toJson(infos));
         return null;
       });
     } catch (Exception e) {
@@ -346,8 +315,8 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
   @Override
   public synchronized void onAddAngularObject(String interpreterGroupId, AngularObject angularObject) {
     try {
-      send((client, process) -> {
-        client.addAngularObject(process, angularObject.toJson());
+      callRemoteFunction(client -> {
+        client.addAngularObject(intpGroupId, angularObject.toJson());
         return null;
       });
     } catch (Exception e) {
@@ -358,8 +327,8 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
   @Override
   public void onUpdateAngularObject(String interpreterGroupId, AngularObject angularObject) {
     try {
-      send((client, process) -> {
-        client.updateAngularObject(process, angularObject.toJson());
+      callRemoteFunction(client -> {
+        client.updateAngularObject(intpGroupId, angularObject.toJson());
         return null;
       });
     } catch (Exception e) {
@@ -370,8 +339,8 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
   @Override
   public void onRemoveAngularObject(String interpreterGroupId, AngularObject angularObject) {
     try {
-      send((client, process) -> {
-        client.removeAngularObject(process,
+      callRemoteFunction(client -> {
+        client.removeAngularObject(intpGroupId,
                 angularObject.getNoteId(),
                 angularObject.getParagraphId(),
                 angularObject.getName());
@@ -382,10 +351,10 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
     }
   }
 
-  public void updateParagraphConfig(ExecutionIdentity execution, Map<String, String> config) {
+  public void updateParagraphConfig(String noteId, String paragraphId, Map<String, String> config) {
     try {
-      send((client, process) -> {
-        client.updateParagraphConfig(process, execution, config);
+      callRemoteFunction(client -> {
+        client.updateParagraphConfig(noteId, paragraphId, config);
         return null;
       });
     } catch (Exception e) {
@@ -395,6 +364,6 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
 
   @Override
   public void close() {
-    attachment.pool.close();
+    remoteClient.close();
   }
 }

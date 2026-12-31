@@ -64,12 +64,10 @@ import java.util.Map.Entry;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Collectors;
 
 import static org.apache.zeppelin.conf.ZeppelinConfiguration.ConfVars.ZEPPELIN_INTERPRETER_CONNECTION_POOL_SIZE;
-import static org.apache.zeppelin.conf.ZeppelinConfiguration.ConfVars.ZEPPELIN_INTERPRETER_CONNECT_TIMEOUT;
 import static org.apache.zeppelin.conf.ZeppelinConfiguration.ConfVars.ZEPPELIN_INTERPRETER_OUTPUT_LIMIT;
 import static org.apache.zeppelin.util.IdHashes.generateId;
 
@@ -339,10 +337,6 @@ public class InterpreterSetting {
     return this;
   }
 
-  InterpreterProcessRegistry getProcessRegistry() {
-    return interpreterEventServer.getProcessRegistry();
-  }
-
   public InterpreterSetting setInterpreterEventServer(
       RemoteInterpreterEventServer interpreterEventServer) {
     this.interpreterEventServer = interpreterEventServer;
@@ -461,18 +455,12 @@ public class InterpreterSetting {
     }
   }
 
-  void removeInterpreterGroup(ManagedInterpreterGroup group) {
+  void removeInterpreterGroup(String groupId) {
     try {
       interpreterGroupWriteLock.lock();
-      // InterpreterGroup.equals compares logical IDs, not instances.
-      if (interpreterGroups.get(group.getId()) == group) {
-        interpreterGroups.remove(group.getId());
-      }
+      this.interpreterGroups.remove(groupId);
     } finally {
       interpreterGroupWriteLock.unlock();
-    }
-    synchronized (group) {
-      group.notifyAll();
     }
   }
 
@@ -533,17 +521,21 @@ public class InterpreterSetting {
     if (interpreterGroup != null) {
       String sessionId = getInterpreterSessionId(executionContext);
       interpreterGroup.close(sessionId);
+      if (interpreterGroup.isEmpty()) {
+        interpreterGroups.remove(interpreterGroup.getId());
+      }
     }
   }
 
   public void close() {
     LOGGER.info("Close InterpreterSetting: {}", name);
-    List<Thread> closeThreads = getAllInterpreterGroups().stream()
+    List<Thread> closeThreads = interpreterGroups.values().stream()
             .map(g -> new Thread(g::close, name + "-close"))
             .peek(t -> t.setUncaughtExceptionHandler((th, e) ->
                     LOGGER.error("InterpreterSetting close error", e)))
             .peek(Thread::start)
             .collect(Collectors.toList());
+    interpreterGroups.clear();
     for (Thread t : closeThreads) {
       try {
         t.join();
@@ -860,7 +852,9 @@ public class InterpreterSetting {
     InterpreterLaunchContext launchContext = new
         InterpreterLaunchContext(properties, option, interpreterRunner, userName,
         interpreterGroupId, id, group, name, interpreterEventServer.getPort(), interpreterEventServer.getHost());
-    return (RemoteInterpreterProcess) launcher.launch(launchContext);
+    RemoteInterpreterProcess process = (RemoteInterpreterProcess) launcher.launch(launchContext);
+    recoveryStorage.onInterpreterClientStart(process);
+    return process;
   }
 
   List<Interpreter> getOrCreateSession(String user, String noteId) {
@@ -868,46 +862,13 @@ public class InterpreterSetting {
   }
 
   List<Interpreter> getOrCreateSession(ExecutionContext executionContext) {
+    ManagedInterpreterGroup interpreterGroup = getOrCreateInterpreterGroup(executionContext);
+    Preconditions.checkNotNull(interpreterGroup, "No InterpreterGroup existed for {}", executionContext);
     String sessionId = getInterpreterSessionId(executionContext);
-    // Only acquisition can wait. Share one deadline across same-key group replacements.
-    long deadline = 0;
-    boolean waiting = false;
-    while (true) {
-      ManagedInterpreterGroup group = getOrCreateInterpreterGroup(executionContext);
-      synchronized (group) {
-        if (!group.isSessionClosing(sessionId)) {
-          boolean noteScoped = option.perNoteScoped() && !option.isExistingProcess()
-              && StringUtils.isBlank(executionContext.getInterpreterGroupId());
-          return group.getOrCreateSession(executionContext.getUser(), sessionId,
-              noteScoped ? executionContext.getNoteId() : null);
-        }
-        if (!waiting) {
-          deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(sessionWaitTimeoutMillis());
-          waiting = true;
-        }
-        long remaining = deadline - System.nanoTime();
-        if (remaining <= 0) {
-          throw new IllegalStateException("Timed out waiting for interpreter session: " + sessionId);
-        }
-        // Removal can race with acquiring this monitor; don't miss its notification.
-        if (interpreterGroups.get(group.getId()) == group) {
-          try {
-            TimeUnit.NANOSECONDS.timedWait(group, remaining);
-          } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException(
-                "Interrupted waiting for interpreter session: " + sessionId, e);
-          }
-        }
-      }
-    }
-  }
-
-  private long sessionWaitTimeoutMillis() {
-    String override = getJavaProperties()
-        .getProperty(ZEPPELIN_INTERPRETER_CONNECT_TIMEOUT.getVarName());
-    return override == null ? zConf.getTime(ZEPPELIN_INTERPRETER_CONNECT_TIMEOUT)
-        : Long.parseLong(override);
+    boolean noteScoped = option.perNoteScoped() && !option.isExistingProcess()
+        && StringUtils.isBlank(executionContext.getInterpreterGroupId());
+    return interpreterGroup.getOrCreateSession(executionContext.getUser(), sessionId,
+        noteScoped ? executionContext.getNoteId() : null);
   }
 
   public Interpreter getDefaultInterpreter(String user, String noteId) {

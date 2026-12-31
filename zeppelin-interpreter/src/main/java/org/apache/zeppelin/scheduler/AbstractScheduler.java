@@ -65,8 +65,13 @@ public abstract class AbstractScheduler implements Scheduler {
   @Override
   public void submit(Job<?> job) {
     job.setStatus(Job.Status.PENDING);
+    try {
+      queue.put(job);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new RuntimeException(String.format("Unable to submit job %s", job.getId()), e);
+    }
     jobs.put(job.getId(), job);
-    queue.add(job);
   }
 
   @Override
@@ -101,21 +106,12 @@ public abstract class AbstractScheduler implements Scheduler {
 
   public abstract void runJobInScheduler(Job<?> job);
 
-  private void forget(Job<?> job) {
-    // Job.equals uses the ID, which can also belong to a newer submission.
-    jobs.computeIfPresent(job.getId(), (id, current) -> current == job ? null : current);
-  }
-
   @Override
   public void stop() {
     terminate = true;
     for (Job<?> job : queue) {
       job.aborted = true;
-      try {
-        job.jobAbort();
-      } catch (RuntimeException e) {
-        LOGGER.warn("Failed to cancel queued job {}", job.getId(), e);
-      }
+      job.jobAbort();
     }
     if (schedulerThread != null) {
       schedulerThread.interrupt();
@@ -135,7 +131,6 @@ public abstract class AbstractScheduler implements Scheduler {
       if (runningJob.isAborted()) {
         LOGGER.info("Job {} is aborted", runningJob.getId());
         runningJob.setStatus(Job.Status.ABORT);
-        forget(runningJob);
         runningJob.aborted = false;
         return;
       }
@@ -164,6 +159,6 @@ public abstract class AbstractScheduler implements Scheduler {
     LOGGER.info("Job {} finished by scheduler {} with status {}", runningJob.getId(), name, runningJob.getStatus());
     // reset aborted flag to allow retry
     runningJob.aborted = false;
-    forget(runningJob);
+    jobs.remove(runningJob.getId());
   }
 }

@@ -88,7 +88,7 @@ public abstract class InterpreterLauncher {
     // try to recover it first
     if (zConf.isRecoveryEnabled()) {
       InterpreterClient recoveredClient =
-              recoveryStorage.claimInterpreterClient(context.getInterpreterGroupId());
+              recoveryStorage.getInterpreterClient(context.getInterpreterGroupId());
       if (recoveredClient != null) {
         if (recoveredClient.isRunning()) {
           LOGGER.info("Recover interpreter process running at {}:{} of interpreter group: {}",
@@ -96,6 +96,7 @@ public abstract class InterpreterLauncher {
                   recoveredClient.getInterpreterGroupId());
           return recoveredClient;
         } else {
+          recoveryStorage.removeInterpreterClient(context.getInterpreterGroupId());
           LOGGER.warn("Unable to recover interpreter process: {}:{}, as it is already terminated.", recoveredClient.getHost(), recoveredClient.getPort());
         }
       }

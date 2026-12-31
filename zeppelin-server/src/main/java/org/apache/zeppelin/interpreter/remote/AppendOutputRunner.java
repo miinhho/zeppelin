@@ -22,7 +22,7 @@ import org.slf4j.LoggerFactory;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import org.apache.zeppelin.interpreter.InterpreterProcessRegistry.Execution;
+import java.util.Objects;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -82,15 +82,13 @@ public class AppendOutputRunner {
 
   private long flush(ParagraphOutputKey key, StringBuilder data) {
     long size = data.length();
-    Execution execution = key.execution;
     try {
-      execution.requireCurrent();
-      listener.onParagraphOutputAppend(execution.getNoteId(), execution.getParagraphId(),
-          key.index, execution.getExecutionOwner(), data.toString());
+      listener.onParagraphOutputAppend(
+          key.noteId, key.paragraphId, key.index, key.executionOwner, data.toString());
     } catch (RuntimeException e) {
       // A stale paragraph must not abort delivery of later output in this drain.
       LOGGER.warn("Failed to append output for note {} paragraph {}",
-          execution.getNoteId(), execution.getParagraphId(), e);
+          key.noteId, key.paragraphId, e);
     } finally {
       // A callback's interrupt must not leak to the next callback or stop the output worker.
       Thread.interrupted();
@@ -100,30 +98,45 @@ public class AppendOutputRunner {
   }
 
   private static final class ParagraphOutputKey {
-    private final Execution execution;
+    private final String noteId;
+    private final String paragraphId;
     private final int index;
+    private final String executionOwner;
 
     private ParagraphOutputKey(AppendOutputBuffer append) {
-      execution = append.getExecution();
+      noteId = append.getNoteId();
+      paragraphId = append.getParagraphId();
       index = append.getIndex();
+      executionOwner = append.getExecutionOwner();
     }
 
     private boolean matches(AppendOutputBuffer append) {
-      return execution == append.getExecution() && index == append.getIndex();
+      return index == append.getIndex()
+          && Objects.equals(noteId, append.getNoteId())
+          && Objects.equals(paragraphId, append.getParagraphId())
+          && Objects.equals(executionOwner, append.getExecutionOwner());
     }
 
     @Override
     public boolean equals(Object other) {
+      if (this == other) {
+        return true;
+      }
       if (!(other instanceof ParagraphOutputKey)) {
         return false;
       }
       ParagraphOutputKey key = (ParagraphOutputKey) other;
-      return execution == key.execution && index == key.index;
+      return index == key.index && Objects.equals(noteId, key.noteId)
+          && Objects.equals(paragraphId, key.paragraphId)
+          && Objects.equals(executionOwner, key.executionOwner);
     }
 
     @Override
     public int hashCode() {
-      return 31 * System.identityHashCode(execution) + index;
+      int hash = Objects.hashCode(noteId);
+      hash = 31 * hash + Objects.hashCode(paragraphId);
+      hash = 31 * hash + index;
+      return 31 * hash + Objects.hashCode(executionOwner);
     }
   }
 }

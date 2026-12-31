@@ -43,6 +43,7 @@ import com.spotify.docker.client.DockerClient;
 import com.spotify.docker.client.LogStream;
 import com.spotify.docker.client.ProgressHandler;
 import com.spotify.docker.client.exceptions.DockerException;
+import com.spotify.docker.client.messages.Container;
 import com.spotify.docker.client.messages.ContainerConfig;
 import com.spotify.docker.client.messages.ContainerCreation;
 import com.spotify.docker.client.messages.ContainerState;
@@ -130,7 +131,7 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
     this.envs = new HashMap<>(envs);
 
     this.zConf = zConf;
-    this.containerName = interpreterGroupId.toLowerCase() + "-" + getRegistrationId();
+    this.containerName = interpreterGroupId.toLowerCase();
 
     containerZeppelinHome = zConf.getString(ConfVars.ZEPPELIN_DOCKER_CONTAINER_HOME);
     containerSparkHome = zConf.getString(ConfVars.ZEPPELIN_DOCKER_CONTAINER_SPARK_HOME);
@@ -165,6 +166,8 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
   public void start(String userName) throws IOException {
     docker = createDockerClient(dockerHost);
 
+    removeExistContainer(containerName);
+
     final Map<String, List<PortBinding>> portBindings = new HashMap<>();
 
     // Bind container ports to host ports
@@ -180,7 +183,15 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
     final HostConfig hostConfig = HostConfig.builder()
         .networkMode("host").portBindings(portBindings).build();
 
-    String dockerCommand = getDockerCommand();
+    DockerSpecTemplate specTemplate = new DockerSpecTemplate();
+    specTemplate.loadProperties(getTemplateBindings());
+    URL urlTemplate = this.getClass().getResource(DOCKER_INTP_JINJA);
+    String template = Resources.toString(urlTemplate, StandardCharsets.UTF_8);
+    String dockerCommand = specTemplate.render(template);
+    int firstLineIsNewline = dockerCommand.indexOf("\n");
+    if (firstLineIsNewline == 0) {
+      dockerCommand = dockerCommand.replaceFirst("\n", "");
+    }
     LOGGER.info("dockerCommand = {}", dockerCommand);
 
     List<String> listEnv = getListEnvs();
@@ -226,7 +237,7 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
 
     // Create, start and prepare the container. If anything fails after the
     // container has been created/started, roll it back so we don't leak an
-    // orphaned container holding resources.
+    // orphaned container holding resources until the next launch reuses the name.
     try {
       final ContainerCreation containerCreation
           = docker.createContainer(containerConfig, containerName);
@@ -304,16 +315,6 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
   }
 
   @VisibleForTesting
-  String getDockerCommand() throws IOException {
-    DockerSpecTemplate specTemplate = new DockerSpecTemplate();
-    specTemplate.loadProperties(getTemplateBindings());
-    URL urlTemplate = this.getClass().getResource(DOCKER_INTP_JINJA);
-    String template = Resources.toString(urlTemplate, StandardCharsets.UTF_8);
-    String command = specTemplate.render(template);
-    return command.startsWith("\n") ? command.substring(1) : command;
-  }
-
-  @VisibleForTesting
   Properties getTemplateBindings() {
     Properties dockerProperties = new Properties();
 
@@ -331,7 +332,6 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
 
     // interpreter properties overrides the values
     dockerProperties.putAll(Maps.fromProperties(properties));
-    dockerProperties.put("zeppelin.interpreter.registration.id", getRegistrationId());
 
     return dockerProperties;
   }
@@ -409,6 +409,49 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
       Thread.currentThread().interrupt();
     } catch (DockerException e) {
       LOGGER.warn("Failed to remove container {} during cleanup", containerName, e);
+    }
+  }
+
+  // Because docker can't create a container with the same name, it will cause the creation to fail.
+  // If the zeppelin service is abnormal and the container that was created is not closed properly,
+  // the container will not be created again.
+  private void removeExistContainer(String containerName) {
+    boolean isExist = false;
+    try {
+      final List<Container> containers
+          = docker.listContainers(DockerClient.ListContainersParam.allContainers());
+      for (Container container : containers) {
+        for (String name : container.names()) {
+          // because container name like '/md-shared', so need add '/'
+          if (StringUtils.equals(name, "/" + containerName)) {
+            isExist = true;
+            break;
+          }
+        }
+      }
+
+      if (isExist) {
+        LOGGER.info("kill exist container {}", containerName);
+        docker.killContainer(containerName);
+      }
+    } catch (InterruptedException e) {
+      LOGGER.error(e.getMessage(), e);
+      // Restore interrupted state...
+      Thread.currentThread().interrupt();
+    } catch (DockerException e) {
+      LOGGER.error(e.getMessage(), e);
+    } finally {
+      try {
+        if (isExist) {
+          docker.removeContainer(containerName);
+        }
+      } catch (InterruptedException e) {
+        LOGGER.error(e.getMessage(), e);
+        // Restore interrupted state...
+        Thread.currentThread().interrupt();
+      } catch (DockerException e) {
+        LOGGER.error(e.getMessage(), e);
+      }
     }
   }
 

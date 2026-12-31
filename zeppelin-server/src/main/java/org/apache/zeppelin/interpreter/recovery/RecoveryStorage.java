@@ -21,7 +21,7 @@ import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.launcher.InterpreterClient;
 
 import java.io.IOException;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.HashMap;
 import java.util.Map;
 
 
@@ -74,7 +74,7 @@ public abstract class RecoveryStorage {
    */
   public void init() throws IOException {
     Map<String, InterpreterClient> restoredClientsInStorage= restore();
-    this.restoredClients = new ConcurrentHashMap<>();
+    this.restoredClients = new HashMap<String, InterpreterClient>();
     for (Map.Entry<String, InterpreterClient> entry : restoredClientsInStorage.entrySet()) {
       if (entry.getValue().recover()) {
         this.restoredClients.put(entry.getKey(), entry.getValue());
@@ -91,7 +91,15 @@ public abstract class RecoveryStorage {
    * @param interpreterGroupId
    * @return InterpreterClient
    */
-  public InterpreterClient claimInterpreterClient(String interpreterGroupId) {
-    return restoredClients.remove(interpreterGroupId);
+  public InterpreterClient getInterpreterClient(String interpreterGroupId) {
+    if (restoredClients.containsKey(interpreterGroupId)) {
+      return restoredClients.get(interpreterGroupId);
+    } else {
+      return null;
+    }
+  }
+
+  public void removeInterpreterClient(String interpreterGroupId) {
+    this.restoredClients.remove(interpreterGroupId);
   }
 }

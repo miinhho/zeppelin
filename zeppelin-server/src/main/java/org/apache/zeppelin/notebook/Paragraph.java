@@ -547,7 +547,6 @@ public class Paragraph extends JobWithProgressPoller<InterpreterResult> implemen
 
     return InterpreterContext.builder()
             .setNoteId(note.getId())
-            .setPersonalized(note.isPersonalizedMode())
             .setNoteName(note.getName())
             .setParagraphId(getId())
             .setReplName(replName)

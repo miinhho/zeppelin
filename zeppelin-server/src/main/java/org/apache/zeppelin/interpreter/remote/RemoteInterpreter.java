@@ -218,10 +218,9 @@ public class RemoteInterpreter extends Interpreter {
       return new InterpreterResult(InterpreterResult.Code.ERROR,
               "Interpreter process is not running\n" + interpreterProcess.getErrorMessage());
     }
-    RemoteInterpreterContext request = convert(context);
-    request.setExecutionId(getInterpreterGroup().beginExecution(this, context));
-    return interpreterProcess.interpretOnce(client -> {
-          RemoteInterpreterResult remoteResult = client.interpret(sessionId, className, st, request);
+    return interpreterProcess.callRemoteFunction(client -> {
+          RemoteInterpreterResult remoteResult = client.interpret(
+              sessionId, className, st, convert(context));
           Map<String, Object> remoteConfig = (Map<String, Object>) GSON.fromJson(
               remoteResult.getConfig(), new TypeToken<Map<String, Object>>() {
               }.getType());
@@ -362,8 +361,7 @@ public class RemoteInterpreter extends Interpreter {
         ic.getReplName(), ic.getParagraphTitle(), ic.getParagraphText(),
         GSON.toJson(ic.getAuthenticationInfo()), GSON.toJson(ic.getConfig()), ic.getGui().toJson(),
         GSON.toJson(ic.getNoteGui()),
-        ic.getLocalProperties(), getInterpreterGroup().currentExecutionId(sessionId, ic),
-        ic.isPersonalized());
+        ic.getLocalProperties());
   }
 
   private InterpreterResult convert(RemoteInterpreterResult result) {

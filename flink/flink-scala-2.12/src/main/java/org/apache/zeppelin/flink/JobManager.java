@@ -112,7 +112,7 @@ public class JobManager {
       infos.put("tooltip", "View in Flink web UI");
       infos.put("noteId", context.getNoteId());
       infos.put("paraId", context.getParagraphId());
-      context.getIntpEventClient().onParaInfosReceived(context.getExecutionIdentity(), infos);
+      context.getIntpEventClient().onParaInfosReceived(infos);
     } else {
       LOGGER.warn("No job is associated with paragraph: {}", context.getParagraphId());
     }
@@ -156,7 +156,8 @@ public class JobManager {
           String savePointPath = jobClient.stopWithSavepoint(true, savePointDir).get();
           Map<String, String> config = new HashMap<>();
           config.put(SAVEPOINT_PATH, savePointPath);
-          context.getIntpEventClient().updateParagraphConfig(context.getExecutionIdentity(), config);
+          context.getIntpEventClient().updateParagraphConfig(
+                  context.getNoteId(), context.getParagraphId(), config);
           LOGGER.info("Job {} of paragraph {} is stopped with save point path: {}",
                   jobClient.getJobID(), context.getParagraphId(), savePointPath);
         } catch (Exception e) {
@@ -195,7 +196,7 @@ public class JobManager {
 
     private String flinkWebUrl;
     private JobID jobId;
-    private final InterpreterContext context;
+    private InterpreterContext context;
     private boolean isStreamingInsertInto;
     private int progress;
     private AtomicBoolean running = new AtomicBoolean(true);
@@ -273,7 +274,7 @@ public class JobManager {
                   config.put(LATEST_CHECKPOINT_PATH, checkpointPath);
                   LOGGER.info("Update latest checkpoint path: {}", checkpointPath);
                   context.getIntpEventClient().updateParagraphConfig(
-                          context.getExecutionIdentity(), config);
+                          context.getNoteId(), context.getParagraphId(), config);
                   latestCheckpointPath = checkpointPath;
                 }
               }

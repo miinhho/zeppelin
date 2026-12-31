@@ -44,11 +44,8 @@ import org.apache.zeppelin.interpreter.InterpreterResultMessage;
 import org.apache.zeppelin.interpreter.InterpreterResultMessageOutput;
 import org.apache.zeppelin.interpreter.LazyOpenInterpreter;
 import org.apache.zeppelin.interpreter.LifecycleManager;
-import org.apache.zeppelin.interpreter.thrift.ExecutionIdentity;
 import org.apache.zeppelin.interpreter.thrift.InterpreterCompletion;
 import org.apache.zeppelin.interpreter.thrift.InterpreterRPCException;
-import org.apache.zeppelin.interpreter.thrift.ProcessIdentity;
-import org.apache.zeppelin.interpreter.thrift.RecoveredExecution;
 import org.apache.zeppelin.interpreter.thrift.RegisterInfo;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterContext;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterResult;
@@ -74,13 +71,11 @@ import java.net.URL;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -101,7 +96,6 @@ public class RemoteInterpreterServer extends Thread
   public static final int DEFAULT_SHUTDOWN_TIMEOUT = 2000;
 
   private String interpreterGroupId;
-  private volatile String registrationId;
   private InterpreterGroup interpreterGroup;
   private AngularObjectRegistry angularObjectRegistry;
   private InterpreterHookRegistry hookRegistry;
@@ -114,17 +108,14 @@ public class RemoteInterpreterServer extends Thread
   private String host;
   private int port;
   private TThreadPoolServer server;
-  volatile RemoteInterpreterEventClient intpEventClient;
+  RemoteInterpreterEventClient intpEventClient;
   private LifecycleManager lifecycleManager;
 
   // Hold information for manual progress update
   private ConcurrentMap<String, Integer> progressMap = new ConcurrentHashMap<>();
 
-  // Guard both indexes and submission order with runningJobs. An expired execution must
-  // never expose an older cached result for the same (note, paragraph, personalized user).
-  private final Map<String, RetainedJob> runningJobs = new HashMap<>();
-  private final Map<List<String>, String> latestExecutions = new HashMap<>();
-  private long generation;
+  // keep track of the running jobs for job recovery.
+  private ConcurrentMap<String, InterpretJob> runningJobs = new ConcurrentHashMap<>();
   // cache result threshold, result cache is for purpose of recover paragraph even after
   // paragraph is finished
   private int resultCacheInSeconds;
@@ -165,7 +156,7 @@ public class RemoteInterpreterServer extends Thread
       this.port = intpEventServerPort;
     }
     this.isTest = isTest;
-    this.registrationId = interpreterGroupId;
+    this.interpreterGroupId = interpreterGroupId;
   }
 
   @Override
@@ -196,8 +187,6 @@ public class RemoteInterpreterServer extends Thread
   public void init(Map<String, String> properties) throws InterpreterRPCException, TException {
     this.zProperties = new Properties();
     this.zProperties.putAll(properties);
-    interpreterGroupId = properties.getOrDefault(Constants.LOGICAL_GROUP_ID, interpreterGroupId);
-    registrationId = properties.getOrDefault(Constants.PROCESS_REGISTRATION_ID, registrationId);
 
     try {
       lifecycleManager = createLifecycleManager();
@@ -206,7 +195,7 @@ public class RemoteInterpreterServer extends Thread
       throw new InterpreterRPCException("Fail to create LifecycleManager, cause: " + e.toString());
     }
 
-    if (!isTest && intpEventClient == null) {
+    if (!isTest) {
       int connectionPoolSize = Integer.parseInt(
               zProperties.getProperty("zeppelin.interpreter.connection.poolsize", "100"));
       LOGGER.info("Creating RemoteInterpreterEventClient with connection pool size: {}",
@@ -214,17 +203,18 @@ public class RemoteInterpreterServer extends Thread
       intpEventClient = new RemoteInterpreterEventClient(intpEventServerHost, intpEventServerPort,
               connectionPoolSize);
     }
-    if (intpEventClient != null) {
-      intpEventClient.bind(new ProcessIdentity(interpreterGroupId, registrationId));
-    }
   }
 
   @Override
   public void shutdown() throws InterpreterRPCException, TException {
-    if (intpEventClient != null && registrationId != null) {
+    // unRegisterInterpreterProcess should be a sync operation (outside of shutdown thread),
+    // otherwise it would cause data mismatch between zeppelin server & interpreter process.
+    // e.g. zeppelin server start a new interpreter process, while previous interpreter process
+    // uniregister it with the same interpreter group id: flink-shared-process.
+    if (intpEventClient != null) {
       try {
         LOGGER.info("Unregister interpreter process");
-        intpEventClient.unRegisterInterpreterProcess(registrationId);
+        intpEventClient.unRegisterInterpreterProcess();
       } catch (Exception e) {
         LOGGER.error("Fail to unregister remote interpreter process", e);
       }
@@ -315,7 +305,6 @@ public class RemoteInterpreterServer extends Thread
       className, Map<String, String> properties, String userName) throws InterpreterRPCException, TException {
     try {
       if (interpreterGroup == null) {
-        this.interpreterGroupId = interpreterGroupId;
         interpreterGroup = new InterpreterGroup(interpreterGroupId);
         angularObjectRegistry = new AngularObjectRegistry(interpreterGroup.getId(), intpEventClient);
         hookRegistry = new InterpreterHookRegistry();
@@ -323,7 +312,7 @@ public class RemoteInterpreterServer extends Thread
         interpreterGroup.setInterpreterHookRegistry(hookRegistry);
         interpreterGroup.setAngularObjectRegistry(angularObjectRegistry);
         interpreterGroup.setResourcePool(resourcePool);
-        intpEventClient.bind(new ProcessIdentity(interpreterGroupId, registrationId));
+        intpEventClient.setIntpGroupId(interpreterGroupId);
 
         if (properties.containsKey("zeppelin.interpreter.output.limit")) {
           InterpreterOutput.LIMIT = Integer.parseInt(
@@ -442,15 +431,6 @@ public class RemoteInterpreterServer extends Thread
               } catch (InterpreterException e) {
                 LOGGER.warn("Fail to close interpreter", e);
               }
-              synchronized (runningJobs) {
-                runningJobs.values().removeIf(retained -> {
-                  if (retained.job.interpreter != inp) {
-                    return false;
-                  }
-                  latestExecutions.remove(retained.slot);
-                  return true;
-                });
-              }
               it.remove();
               break;
             }
@@ -461,93 +441,26 @@ public class RemoteInterpreterServer extends Thread
   }
 
   @Override
-  public List<RecoveredExecution> getRetainedExecutions() {
-    synchronized (runningJobs) {
-      List<RetainedJob> ordered = new ArrayList<>(runningJobs.values());
-      ordered.sort(Comparator.comparingLong(job -> job.generation));
-      List<RecoveredExecution> snapshot = new ArrayList<>(ordered.size());
-      for (RetainedJob job : ordered) {
-        snapshot.add(job.execution.deepCopy());
-      }
-      return snapshot;
-    }
-  }
-
-  @Override
-  public synchronized void reconnect(
-      String host, int port, String registrationId) throws InterpreterRPCException {
+  public void reconnect(String host, int port) throws InterpreterRPCException, TException {
     try {
       LOGGER.info("Reconnect to this interpreter process from {}:{}", host, port);
-      int poolSize = Integer.parseInt(
-          zProperties.getProperty("zeppelin.interpreter.connection.poolsize", "100"));
-      // Keep the connector shared by existing outputs, contexts, registries and remote resources.
-      intpEventClient.reconnect(host, port, poolSize,
-          new ProcessIdentity(interpreterGroupId, registrationId));
-      this.registrationId = registrationId;
+      this.intpEventServerHost = host;
+      this.intpEventServerPort = port;
+      intpEventClient = new RemoteInterpreterEventClient(intpEventServerHost, intpEventServerPort,
+              Integer.parseInt(zProperties.getProperty("zeppelin.interpreter.connection.poolsize", "100")));
+      intpEventClient.setIntpGroupId(interpreterGroupId);
+
+      this.angularObjectRegistry = new AngularObjectRegistry(interpreterGroup.getId(), intpEventClient);
+      this.resourcePool = new DistributedResourcePool(interpreterGroup.getId(), intpEventClient);
+
+      // reset all the available InterpreterContext's components that use intpEventClient.
+      for (InterpreterContext context : InterpreterContext.getAllContexts().values()) {
+        context.setIntpEventClient(intpEventClient);
+        context.setAngularObjectRegistry(angularObjectRegistry);
+        context.setResourcePool(resourcePool);
+      }
     } catch (Exception e) {
       throw new InterpreterRPCException(e.toString());
-    }
-  }
-
-  private static final class RetainedJob {
-    final InterpretJob job;
-    final RecoveredExecution execution;
-    final List<String> slot;
-    final long generation;
-
-    RetainedJob(InterpretJob job, String sessionId, long generation) {
-      this.job = job;
-      this.generation = generation;
-      InterpreterContext context = job.context;
-      String owner = context.getAuthenticationInfo() == null
-          ? null : context.getAuthenticationInfo().getUser();
-      execution = new RecoveredExecution(context.getNoteId(), context.getParagraphId(),
-          context.getExecutionId(), sessionId, job.interpreter.getClassName(), owner,
-          context.isPersonalized());
-      slot = Arrays.asList(context.getNoteId(), context.getParagraphId(),
-          context.isPersonalized() ? owner : null);
-    }
-
-    boolean matches(String sessionId, String className, RemoteInterpreterContext request) {
-      return execution.getSessionId().equals(sessionId)
-          && execution.getClassName().equals(className)
-          && execution.getNoteId().equals(request.getNoteId())
-          && execution.getParagraphId().equals(request.getParagraphId())
-          && execution.isPersonalized() == request.isPersonalized()
-          && Objects.equals(execution.getOwner(), executionOwnerOf(request));
-    }
-  }
-
-  private InterpretJob findJob(String sessionId, String className, RemoteInterpreterContext request) {
-    synchronized (runningJobs) {
-      RetainedJob retained = runningJobs.get(request.getExecutionId());
-      return retained != null && retained.matches(sessionId, className, request)
-          ? retained.job : null;
-    }
-  }
-
-  private void submit(String sessionId, Scheduler scheduler, InterpretJob job) {
-    String id = job.context.getExecutionId();
-    synchronized (runningJobs) {
-      if (StringUtils.isBlank(id) || runningJobs.containsKey(id)) {
-        throw new IllegalArgumentException("Missing or duplicate execution ID");
-      }
-      RetainedJob retained = new RetainedJob(job, sessionId, ++generation);
-      scheduler.submit(job);
-      String previous = latestExecutions.put(retained.slot, id);
-      if (previous != null) {
-        runningJobs.remove(previous);
-      }
-      runningJobs.put(id, retained);
-    }
-  }
-
-  private void expire(String executionId) {
-    synchronized (runningJobs) {
-      RetainedJob expired = runningJobs.remove(executionId);
-      if (expired != null) {
-        latestExecutions.remove(expired.slot);
-      }
     }
   }
 
@@ -567,15 +480,14 @@ public class RemoteInterpreterServer extends Thread
       InterpreterContext context = convert(interpreterContext);
       context.setInterpreterClassName(intp.getClassName());
 
-      String executionId = context.getExecutionId();
-      InterpretJob interpretJob;
+      InterpretJob interpretJob = null;
       boolean isRecover = Boolean.parseBoolean(
               context.getLocalProperties().getOrDefault("isRecover", "false"));
       if (isRecover) {
         LOGGER.info("Recovering paragraph: {} of note: {}",
                 context.getParagraphId(), context.getNoteId());
-        interpretJob = findJob(sessionId, className, interpreterContext);
-        if (interpretJob == null || interpretJob.interpreter != intp) {
+        interpretJob = runningJobs.get(context.getParagraphId());
+        if (interpretJob == null) {
           InterpreterResult result = new InterpreterResult(Code.ERROR, "Job is finished, unable to recover it");
           return convert(result,
                   context.getConfig(),
@@ -592,7 +504,8 @@ public class RemoteInterpreterServer extends Thread
                 intp,
                 st,
                 context);
-        submit(sessionId, scheduler, interpretJob);
+        runningJobs.put(context.getParagraphId(), interpretJob);
+        scheduler.submit(interpretJob);
       }
 
       while (!interpretJob.isTerminated()) {
@@ -606,14 +519,10 @@ public class RemoteInterpreterServer extends Thread
         }
       }
 
-      if (!isRecover) {
-        progressMap.remove(context.getParagraphId());
-        if (resultCacheInSeconds > 0) {
-          resultCleanService.schedule(() -> expire(executionId), resultCacheInSeconds, TimeUnit.SECONDS);
-        } else {
-          expire(executionId);
-        }
-      }
+      progressMap.remove(context.getParagraphId());
+      resultCleanService.schedule(() -> {
+        runningJobs.remove(context.getParagraphId());
+      }, resultCacheInSeconds, TimeUnit.SECONDS);
 
       InterpreterResult result = interpretJob.getReturn();
       // in case of job abort in PENDING status, result can be null
@@ -645,11 +554,11 @@ public class RemoteInterpreterServer extends Thread
         }
       }
       if (!Thread.currentThread().isInterrupted()) {
-        RegisterInfo registerInfo = new RegisterInfo(host, port, registrationId);
-        try (RemoteInterpreterEventClient bootstrap =
-                 new RemoteInterpreterEventClient(intpEventServerHost, intpEventServerPort, 1)) {
+        RegisterInfo registerInfo = new RegisterInfo(host, port, interpreterGroupId);
+        try {
+          intpEventClient = new RemoteInterpreterEventClient(intpEventServerHost, intpEventServerPort, 10);
           LOGGER.info("Registering interpreter process");
-          bootstrap.registerInterpreterProcess(registerInfo);
+          intpEventClient.registerInterpreterProcess(registerInfo);
           LOGGER.info("Registered interpreter process");
         } catch (Exception e) {
           LOGGER.error("Error while registering interpreter: {}, cause: {}", registerInfo, e);
@@ -658,7 +567,6 @@ public class RemoteInterpreterServer extends Thread
           } catch (Exception e1) {
             LOGGER.warn("Exception occurs while shutting down", e1);
           }
-          return;
         }
       }
 
@@ -718,18 +626,15 @@ public class RemoteInterpreterServer extends Thread
         }
       }
       // Try to unregister the interpreter process in case the interpreter process exit unpredictable via ShutdownHook
-      if (intpEventClient != null && registrationId != null && CAUSE_SHUTDOWN_HOOK.equals(cause)) {
+      if (intpEventClient != null && CAUSE_SHUTDOWN_HOOK.equals(cause)) {
         try {
           LOGGER.info("Unregister interpreter process");
-          intpEventClient.unRegisterInterpreterProcess(registrationId);
+          intpEventClient.unRegisterInterpreterProcess();
         } catch (Exception e) {
           LOGGER.error("Fail to unregister remote interpreter process", e);
         }
       }
 
-      if (intpEventClient != null) {
-        intpEventClient.close();
-      }
       server.stop();
 
       // server.stop() does not always finish server.serve() loop
@@ -927,7 +832,7 @@ public class RemoteInterpreterServer extends Thread
 
     @Override
     protected boolean jobAbort() {
-      return getStatus() == Status.PENDING;
+      return false;
     }
 
     @Override
@@ -942,32 +847,23 @@ public class RemoteInterpreterServer extends Thread
                      String className,
                      RemoteInterpreterContext interpreterContext)
           throws InterpreterRPCException, TException {
-    InterpretJob job = findJob(sessionId, className, interpreterContext);
-    if (job == null || job.interpreter != getInterpreter(sessionId, className)) {
-      return;
+    LOGGER.info("cancel {} {}", className, interpreterContext.getParagraphId());
+    Interpreter intp = getInterpreter(sessionId, className);
+    String jobId = interpreterContext.getParagraphId();
+    Job<?> job = intp.getScheduler().getJob(jobId);
+
+    if (job != null && job.getStatus() == Status.PENDING) {
+      job.setStatus(Status.ABORT);
+    } else {
+      Thread thread = new Thread( ()-> {
+        try {
+          intp.cancel(convert(interpreterContext, null));
+        } catch (InterpreterException e) {
+          LOGGER.error("Fail to cancel paragraph: {}", interpreterContext.getParagraphId());
+        }
+      });
+      thread.start();
     }
-    // Share the FIFO start gate: wake the RPC waiter and prevent a queued start.
-    synchronized (job) {
-      if (job.getStatus() == Status.PENDING) {
-        job.abort();
-        job.setStatus(Status.ABORT);
-        return;
-      }
-      if (job.getStatus() != Status.RUNNING) {
-        return;
-      }
-    }
-    new Thread(() -> {
-      if (job.getStatus() != Status.RUNNING
-          || findJob(sessionId, className, interpreterContext) != job) {
-        return;
-      }
-      try {
-        job.interpreter.cancel(job.context);
-      } catch (InterpreterException e) {
-        LOGGER.error("Fail to cancel paragraph: {}", interpreterContext.getParagraphId(), e);
-      }
-    }).start();
   }
 
   @Override
@@ -1021,8 +917,7 @@ public class RemoteInterpreterServer extends Thread
 
   private InterpreterContext convert(RemoteInterpreterContext ric) {
     return convert(ric, createInterpreterOutput(
-        new ExecutionIdentity(ric.getNoteId(), ric.getParagraphId(), ric.getExecutionId()),
-        executionOwnerOf(ric)));
+        ric.getNoteId(), ric.getParagraphId(), executionOwnerOf(ric)));
   }
 
   private static String executionOwnerOf(RemoteInterpreterContext ric) {
@@ -1036,8 +931,6 @@ public class RemoteInterpreterServer extends Thread
         .setNoteId(ric.getNoteId())
         .setNoteName(ric.getNoteName())
         .setParagraphId(ric.getParagraphId())
-        .setExecutionId(ric.getExecutionId())
-        .setPersonalized(ric.isPersonalized())
         .setReplName(ric.getReplName())
         .setParagraphTitle(ric.getParagraphTitle())
         .setParagraphText(ric.getParagraphText())
@@ -1056,13 +949,14 @@ public class RemoteInterpreterServer extends Thread
   }
 
 
-  protected InterpreterOutput createInterpreterOutput(ExecutionIdentity execution, String executionOwner) {
+  protected InterpreterOutput createInterpreterOutput(final String noteId, final String
+      paragraphId, final String executionOwner) {
     return new InterpreterOutput(new InterpreterOutputListener() {
       @Override
       public void onUpdateAll(InterpreterOutput out) {
         try {
           intpEventClient.onInterpreterOutputUpdateAll(
-              execution, executionOwner, out.toInterpreterResultMessage());
+              noteId, paragraphId, executionOwner, out.toInterpreterResultMessage());
         } catch (IOException e) {
           LOGGER.error(e.getMessage(), e);
         }
@@ -1073,7 +967,7 @@ public class RemoteInterpreterServer extends Thread
         String output = new String(line);
         LOGGER.debug("Output Append: {}", output);
         intpEventClient.onInterpreterOutputAppend(
-            execution, index, executionOwner, output);
+            noteId, paragraphId, index, executionOwner, output);
       }
 
       @Override
@@ -1083,7 +977,7 @@ public class RemoteInterpreterServer extends Thread
           output = new String(out.toByteArray());
           LOGGER.debug("Output Update for index {}: {}", index, output);
           intpEventClient.onInterpreterOutputUpdate(
-              execution, index, executionOwner, out.getType(), output);
+              noteId, paragraphId, index, executionOwner, out.getType(), output);
         } catch (IOException e) {
           LOGGER.error(e.getMessage(), e);
         }

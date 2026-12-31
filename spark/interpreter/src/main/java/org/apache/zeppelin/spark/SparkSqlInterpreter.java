@@ -93,7 +93,6 @@ public class SparkSqlInterpreter extends AbstractInterpreter {
 
     sc.setLocalProperty("spark.scheduler.pool", context.getLocalProperties().get("pool"));
     sc.setJobGroup(Utils.buildJobGroupId(context), Utils.buildJobDesc(context), false);
-    sc.setLocalProperty(SparkUtils.EXECUTION_ID, context.getExecutionId());
     String curSql = null;
     ClassLoader originalClassLoader = Thread.currentThread().getContextClassLoader();
     try {

@@ -72,7 +72,7 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     cmdLine.addArgument("-r", false);
     cmdLine.addArgument(getInterpreterPortRange(), false);
     cmdLine.addArgument("-i", false);
-    cmdLine.addArgument(getRegistrationId(), false);
+    cmdLine.addArgument(getInterpreterGroupId(), false);
     if (isUserImpersonated() && !userName.equals("anonymous")) {
       cmdLine.addArgument("-u", false);
       cmdLine.addArgument(userName, false);

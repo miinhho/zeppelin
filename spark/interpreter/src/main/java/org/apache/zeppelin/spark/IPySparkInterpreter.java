@@ -101,8 +101,7 @@ public class IPySparkInterpreter extends IPythonInterpreter {
       InterpreterContext.set(context);
       String jobGroupId = Utils.buildJobGroupId(context);
       String jobDesc = Utils.buildJobDesc(context);
-      String setJobGroupStmt = "sc.setJobGroup('" + jobGroupId + "', '" + jobDesc + "')\n"
-          + "sc.setLocalProperty('" + SparkUtils.EXECUTION_ID + "', '" + context.getExecutionId() + "')";
+      String setJobGroupStmt = "sc.setJobGroup('" + jobGroupId + "', '" + jobDesc + "')";
       InterpreterResult result = super.interpret(setJobGroupStmt, context);
       if (result.code().equals(InterpreterResult.Code.ERROR)) {
         return new InterpreterResult(InterpreterResult.Code.ERROR, "Fail to setJobGroup");

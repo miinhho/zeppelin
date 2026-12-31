@@ -26,8 +26,8 @@ import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.conf.ZeppelinConfiguration.ConfVars;
 import org.apache.zeppelin.interpreter.InterpreterOption;
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -81,25 +81,6 @@ class DockerInterpreterProcessTest {
     return state;
   }
 
-  @Test
-  void sameGroupLaunchesHaveSeparateRegistrationsAndContainers() throws Exception {
-    DockerInterpreterProcess first = newProcess();
-    DockerInterpreterProcess replacement = newProcess();
-    assertEquals(first.getInterpreterGroupId(), replacement.getInterpreterGroupId());
-    assertNotEquals(first.getRegistrationId(), replacement.getRegistrationId());
-    assertTrue(first.getDockerCommand().contains(" -i " + first.getRegistrationId() + " "));
-    assertTrue(replacement.getDockerCommand().contains(" -i " + replacement.getRegistrationId() + " "));
-
-    DockerClient docker = mock(DockerClient.class);
-    first.docker = docker;
-    replacement.docker = docker;
-    first.stop();
-    replacement.stop();
-    ArgumentCaptor<String> names = ArgumentCaptor.forClass(String.class);
-    verify(docker, times(2)).removeContainer(names.capture());
-    assertNotEquals(names.getAllValues().get(0), names.getAllValues().get(1));
-  }
-
   // #1: stop() must always close the DockerClient, even when killing the container
   // fails, so the underlying HTTP socket / file descriptors are never leaked.
   @Test
@@ -122,6 +103,7 @@ class DockerInterpreterProcessTest {
     DockerClient mockDocker = mock(DockerClient.class);
     doReturn(mockDocker).when(intp).createDockerClient(anyString());
 
+    when(mockDocker.listContainers(any())).thenReturn(Collections.emptyList());
     when(mockDocker.createContainer(any(ContainerConfig.class), anyString()))
         .thenReturn(ContainerCreation.builder().id("test-container-id").build());
     // Container is created and started, then preparation (the first exec) fails.
@@ -141,6 +123,7 @@ class DockerInterpreterProcessTest {
     DockerClient mockDocker = mock(DockerClient.class);
     doReturn(mockDocker).when(intp).createDockerClient(anyString());
 
+    when(mockDocker.listContainers(any())).thenReturn(Collections.emptyList());
     when(mockDocker.createContainer(any(ContainerConfig.class), anyString()))
         .thenReturn(ContainerCreation.builder().id("test-container-id").build());
     // Container is created and started, then preparation (the first exec) fails.
@@ -268,10 +251,11 @@ class DockerInterpreterProcessTest {
         5000, 10);
 
     Properties dockerProperties = intp.getTemplateBindings();
+    assertEquals(10, dockerProperties.size());
 
     assertNotNull(dockerProperties.get("CONTAINER_ZEPPELIN_HOME"));
     assertNotNull(dockerProperties.get("zeppelin.interpreter.container.image"));
-    assertEquals("shared_process", dockerProperties.get("zeppelin.interpreter.group.id"));
+    assertNotNull(dockerProperties.get("zeppelin.interpreter.group.id"));
     assertNotNull(dockerProperties.get("zeppelin.interpreter.group.name"));
     assertNotNull(dockerProperties.get("zeppelin.interpreter.setting.name"));
     assertNotNull(dockerProperties.get("zeppelin.interpreter.localRepo"));

@@ -721,6 +721,13 @@ public class InterpreterSettingManager implements NoteEventListener {
     return statuses;
   }
 
+  // TODO(zjffdu) Current approach is not optimized. we have to iterate all interpreter settings.
+  public void removeInterpreterGroup(String intpGroupId) {
+    for (InterpreterSetting interpreterSetting : interpreterSettings.values()) {
+      interpreterSetting.removeInterpreterGroup(intpGroupId);
+    }
+  }
+
   //TODO(zjffdu) move Resource related api to ResourceManager
   public ResourceSet getAllResources() {
     return getAllResourcesExcept(null);
@@ -1169,7 +1176,6 @@ public class InterpreterSettingManager implements NoteEventListener {
   @Override
   public void onNoteRemove(Note note, AuthenticationInfo subject) {
     String noteId = note.getId();
-    interpreterEventServer.getProcessRegistry().forgetNote(noteId);
 
     // A note may have run under several users or lost its transient bindings on reload.
     for (ManagedInterpreterGroup group : getAllInterpreterGroup()) {

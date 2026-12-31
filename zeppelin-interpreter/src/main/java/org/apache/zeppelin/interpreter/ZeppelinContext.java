@@ -501,7 +501,7 @@ public abstract class ZeppelinContext {
     paragraphIds.add(paragraphId);
     List<Integer> paragraphIndices = new ArrayList<>();
     context.getIntpEventClient()
-        .runParagraphs(context.getExecutionIdentity(), noteId, paragraphIds, paragraphIndices);
+        .runParagraphs(noteId, paragraphIds, paragraphIndices, context.getParagraphId());
   }
 
   @ZeppelinApi
@@ -513,7 +513,7 @@ public abstract class ZeppelinContext {
     List<String> paragraphIds = new ArrayList<>();
     List<Integer> paragraphIndices = new ArrayList<>();
     context.getIntpEventClient()
-        .runParagraphs(context.getExecutionIdentity(), noteId, paragraphIds, paragraphIndices);
+        .runParagraphs(noteId, paragraphIds, paragraphIndices, context.getParagraphId());
   }
 
   /**
@@ -565,7 +565,7 @@ public abstract class ZeppelinContext {
     List<Integer> paragraphIndices = new ArrayList<>();
     paragraphIndices.add(idx);
     context.getIntpEventClient()
-        .runParagraphs(context.getExecutionIdentity(), noteId, paragraphIds, paragraphIndices);
+        .runParagraphs(noteId, paragraphIds, paragraphIndices, context.getParagraphId());
   }
 
   /**

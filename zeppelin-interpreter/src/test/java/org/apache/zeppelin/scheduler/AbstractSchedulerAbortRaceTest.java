@@ -20,7 +20,6 @@ package org.apache.zeppelin.scheduler;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Collections;
@@ -75,21 +74,6 @@ class AbstractSchedulerAbortRaceTest {
 
     assertEquals(Job.Status.ABORT, job.getStatus());
     assertNull(job.getReturn());
-  }
-
-  @Test
-  void completedJobDoesNotRemoveNewerJobWithSameId() {
-    scheduler = new FIFOScheduler("reused-id");
-    SleepingJob old = new SleepingJob("old", null, 0);
-    SleepingJob current = new SleepingJob("current", null, 0);
-    current.setId(old.getId());
-    scheduler.submit(old);
-    scheduler.submit(current);
-    scheduler.runJob(old);
-    assertSame(current, scheduler.getJob(old.getId()));
-    current.abort();
-    scheduler.runJob(current);
-    assertNull(scheduler.getJob(current.getId()));
   }
 
   @Test

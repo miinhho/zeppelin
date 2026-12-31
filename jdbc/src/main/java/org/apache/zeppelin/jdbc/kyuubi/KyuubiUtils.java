@@ -94,7 +94,7 @@ public class KyuubiUtils {
               infos.put("tooltip", "View Application Web UI");
               infos.put("noteId", context.getNoteId());
               infos.put("paraId", context.getParagraphId());
-              context.getIntpEventClient().onParaInfosReceived(context.getExecutionIdentity(), infos);
+              context.getIntpEventClient().onParaInfosReceived(infos);
               jobUrlExtracted = true;
             }
           }

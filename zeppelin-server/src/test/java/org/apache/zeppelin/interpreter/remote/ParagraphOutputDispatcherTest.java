@@ -61,15 +61,12 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.InterpreterResult;
 import org.apache.zeppelin.interpreter.InterpreterResultMessage;
-import org.apache.zeppelin.interpreter.OutputExecutions;
 import org.apache.zeppelin.notebook.Note;
 import org.apache.zeppelin.notebook.NoteManager;
 import org.apache.zeppelin.notebook.repo.NotebookRepo;
 import org.apache.zeppelin.user.AuthenticationInfo;
 
 class ParagraphOutputDispatcherTest {
-  private final OutputExecutions runs = new OutputExecutions();
-
   @Test
   void invalidOutputSettingsIdentifyTheProperty() {
     RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
@@ -85,13 +82,13 @@ class ParagraphOutputDispatcherTest {
   void boundariesFlushEarlierAppendsAndKeepLaterAppendsInOrder() throws Exception {
     RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener)) {
-      dispatcher.appendOutput(runs.get("note", "para"), 0, "a");
-      dispatcher.appendOutput(runs.get("note", "para"), 0, "b");
+      dispatcher.appendOutput("note", "para", 0, null, "a");
+      dispatcher.appendOutput("note", "para", 0, null, "b");
       verifyNoInteractions(listener);
-      dispatcher.updateOutput(runs.get("note", "para"), 0, InterpreterResult.Type.TEXT, "replacement")
+      dispatcher.updateOutput("note", "para", 0, null, InterpreterResult.Type.TEXT, "replacement")
           .get(5, TimeUnit.SECONDS);
-      dispatcher.appendOutput(runs.get("note", "para"), 0, "after");
-      dispatcher.checkpointOutput(runs.get("note", "para")).get(5, TimeUnit.SECONDS);
+      dispatcher.appendOutput("note", "para", 0, null, "after");
+      dispatcher.checkpointOutput("note", "para").get(5, TimeUnit.SECONDS);
       InOrder order = inOrder(listener);
       order.verify(listener).onParagraphOutputAppend("note", "para", 0, null, "ab");
       order.verify(listener).onParagraphOutputUpdated("note", "para", 0, null, InterpreterResult.Type.TEXT, "replacement");
@@ -119,11 +116,11 @@ class ParagraphOutputDispatcherTest {
     }).when(listener).onParagraphOutputAppend("note", "second", 0, null, "second");
 
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener, 1)) {
-      dispatcher.appendOutput(runs.get("note", "first"), 0, "first");
-      dispatcher.appendOutput(runs.get("note", "second"), 0, "second");
-      dispatcher.updateOutput(runs.get("note", "second"), 0, InterpreterResult.Type.TEXT, "first update")
+      dispatcher.appendOutput("note", "first", 0, null, "first");
+      dispatcher.appendOutput("note", "second", 0, null, "second");
+      dispatcher.updateOutput("note", "second", 0, null, InterpreterResult.Type.TEXT, "first update")
           .get(5, TimeUnit.SECONDS);
-      dispatcher.updateOutput(runs.get("note", "second"), 0, InterpreterResult.Type.TEXT, "later update")
+      dispatcher.updateOutput("note", "second", 0, null, InterpreterResult.Type.TEXT, "later update")
           .get(5, TimeUnit.SECONDS);
       assertFalse(nextAppendInterrupted.get());
       verify(listener).onParagraphOutputUpdated(
@@ -146,13 +143,13 @@ class ParagraphOutputDispatcherTest {
         anyString(), anyString(), anyInt(), isNull(), any(), anyString());
 
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener, 1)) {
-      dispatcher.updateAllOutput(runs.get("note", "para"), List.of(
+      dispatcher.updateAllOutput("note", "para", null, List.of(
           new InterpreterResultMessage(InterpreterResult.Type.TEXT, "first"),
           new InterpreterResultMessage(InterpreterResult.Type.TEXT, "second")))
           .get(5, TimeUnit.SECONDS);
-      dispatcher.updateOutput(runs.get("note", "para"), 0, InterpreterResult.Type.TEXT, "later")
+      dispatcher.updateOutput("note", "para", 0, null, InterpreterResult.Type.TEXT, "later")
           .get(5, TimeUnit.SECONDS);
-      dispatcher.updateOutput(runs.get("note", "para"), 0, InterpreterResult.Type.TEXT, "last")
+      dispatcher.updateOutput("note", "para", 0, null, InterpreterResult.Type.TEXT, "last")
           .get(5, TimeUnit.SECONDS);
       verify(listener).onParagraphOutputUpdated(
           "note", "para", 0, null, InterpreterResult.Type.TEXT, "last");
@@ -163,13 +160,13 @@ class ParagraphOutputDispatcherTest {
   void interleavedAppendsMergeWithinEachBoundary() throws Exception {
     RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener)) {
-      dispatcher.appendOutput(runs.get("note", "first"), 0, "a");
-      dispatcher.appendOutput(runs.get("note", "second"), 0, "b");
-      dispatcher.appendOutput(runs.get("note", "first"), 0, "c");
-      dispatcher.updateOutput(runs.get("note", "first"), 0, InterpreterResult.Type.TEXT, "replace")
+      dispatcher.appendOutput("note", "first", 0, null, "a");
+      dispatcher.appendOutput("note", "second", 0, null, "b");
+      dispatcher.appendOutput("note", "first", 0, null, "c");
+      dispatcher.updateOutput("note", "first", 0, null, InterpreterResult.Type.TEXT, "replace")
           .get(5, TimeUnit.SECONDS);
-      dispatcher.appendOutput(runs.get("note", "first"), 0, "after");
-      dispatcher.checkpointOutput(runs.get("note", "first")).get(5, TimeUnit.SECONDS);
+      dispatcher.appendOutput("note", "first", 0, null, "after");
+      dispatcher.checkpointOutput("note", "first").get(5, TimeUnit.SECONDS);
 
       InOrder order = inOrder(listener);
       order.verify(listener).onParagraphOutputAppend("note", "first", 0, null, "ac");
@@ -190,10 +187,10 @@ class ParagraphOutputDispatcherTest {
         String token = i + ";";
         expected.append(token);
         for (int paragraph = 0; paragraph < 4; paragraph++) {
-          dispatcher.appendOutput(runs.get("note", "p" + paragraph), 0, token);
+          dispatcher.appendOutput("note", "p" + paragraph, 0, null, token);
         }
       }
-      dispatcher.checkpointOutput(runs.get("note", "p0")).get(5, TimeUnit.SECONDS);
+      dispatcher.checkpointOutput("note", "p0").get(5, TimeUnit.SECONDS);
 
       InOrder order = inOrder(listener);
       for (int paragraph = 0; paragraph < 4; paragraph++) {
@@ -214,11 +211,11 @@ class ParagraphOutputDispatcherTest {
     }).when(listener).onParagraphOutputAppend("note", "para", 0, null, "periodic");
     ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener)) {
-      dispatcher.appendOutput(runs.get("note", "para"), 0, "periodic");
+      dispatcher.appendOutput("note", "para", 0, null, "periodic");
       timer.scheduleWithFixedDelay(dispatcher::flush, 0,
           AppendOutputRunner.BUFFER_TIME_MS, TimeUnit.MILLISECONDS);
       assertTrue(delivered.await(5, TimeUnit.SECONDS));
-      dispatcher.checkpointOutput(runs.get("note", "para")).get(5, TimeUnit.SECONDS);
+      dispatcher.checkpointOutput("note", "para").get(5, TimeUnit.SECONDS);
       verify(listener).onParagraphOutputAppend("note", "para", 0, null, "periodic");
     } finally {
       timer.shutdownNow();
@@ -241,11 +238,11 @@ class ParagraphOutputDispatcherTest {
       return null;
     }).when(listener).onParagraphOutputAppend("note", "para", 0, null, "later");
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener)) {
-      dispatcher.appendOutput(runs.get("note", "para"), 0, "slow");
+      dispatcher.appendOutput("note", "para", 0, null, "slow");
       dispatcher.flush();
       assertTrue(entered.await(5, TimeUnit.SECONDS));
       assertTimeoutPreemptively(Duration.ofSeconds(1), () -> {
-        dispatcher.appendOutput(runs.get("note", "para"), 0, "later");
+        dispatcher.appendOutput("note", "para", 0, null, "later");
         dispatcher.flush();
       });
       release.countDown();
@@ -262,12 +259,12 @@ class ParagraphOutputDispatcherTest {
     doThrow(new IllegalStateException("removed")).when(listener)
         .onParagraphOutputUpdated("note", "gone", 0, null, InterpreterResult.Type.TEXT, "bad");
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener)) {
-      Future<Void> failed = dispatcher.updateOutput(runs.get("note", "gone"), 0, InterpreterResult.Type.TEXT, "bad");
+      Future<Void> failed = dispatcher.updateOutput("note", "gone", 0, null, InterpreterResult.Type.TEXT, "bad");
       ExecutionException failure = assertThrows(ExecutionException.class,
           () -> failed.get(5, TimeUnit.SECONDS));
       assertEquals("removed", failure.getCause().getMessage());
-      dispatcher.appendOutput(runs.get("note", "present"), 0, "good");
-      dispatcher.checkpointOutput(runs.get("note", "present")).get(5, TimeUnit.SECONDS);
+      dispatcher.appendOutput("note", "present", 0, null, "good");
+      dispatcher.checkpointOutput("note", "present").get(5, TimeUnit.SECONDS);
       verify(listener).onParagraphOutputAppend("note", "present", 0, null, "good");
     }
   }
@@ -280,10 +277,10 @@ class ParagraphOutputDispatcherTest {
     doThrow(error).when(listener).onParagraphOutputAppend("note", "para", 0, null, "bad");
     // With a single worker, the unrelated note progresses only if the worker survives.
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener, 1)) {
-      dispatcher.appendOutput(runs.get("note", "para"), 0, "bad");
+      dispatcher.appendOutput("note", "para", 0, null, "bad");
       Future<Void> sameBatch = "update".equals(boundary)
-          ? dispatcher.updateOutput(runs.get("note", "para"), 0, InterpreterResult.Type.TEXT, "update")
-          : dispatcher.checkpointOutput(runs.get("note", "para"));
+          ? dispatcher.updateOutput("note", "para", 0, null, InterpreterResult.Type.TEXT, "update")
+          : dispatcher.checkpointOutput("note", "para");
       ExecutionException failure = assertThrows(ExecutionException.class,
           () -> sameBatch.get(5, TimeUnit.SECONDS));
       assertSame(error, failure.getCause());
@@ -291,7 +288,7 @@ class ParagraphOutputDispatcherTest {
         verify(listener, never()).checkpointOutput("note", "para");
       }
 
-      dispatcher.updateOutput(runs.get("other", "para"), 0, InterpreterResult.Type.TEXT, "later")
+      dispatcher.updateOutput("other", "para", 0, null, InterpreterResult.Type.TEXT, "later")
           .get(5, TimeUnit.SECONDS);
       verify(listener).onParagraphOutputUpdated(
           "other", "para", 0, null, InterpreterResult.Type.TEXT, "later");
@@ -311,15 +308,15 @@ class ParagraphOutputDispatcherTest {
     doThrow(new StackOverflowError("append failed")).when(listener)
         .onParagraphOutputAppend("note", "para", 0, null, "bad");
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener, 1)) {
-      dispatcher.appendOutput(runs.get("blocker", "para"), 0, "hold");
+      dispatcher.appendOutput("blocker", "para", 0, null, "hold");
       dispatcher.flush();
       assertTrue(entered.await(5, TimeUnit.SECONDS));
 
       // The update queued behind the failed batch must run without waiting for flush().
-      dispatcher.appendOutput(runs.get("note", "para"), 0, "bad");
-      Future<Void> checkpoint = dispatcher.checkpointOutput(runs.get("note", "para"));
+      dispatcher.appendOutput("note", "para", 0, null, "bad");
+      Future<Void> checkpoint = dispatcher.checkpointOutput("note", "para");
       Future<Void> after =
-          dispatcher.updateOutput(runs.get("note", "para"), 0, InterpreterResult.Type.TEXT, "after");
+          dispatcher.updateOutput("note", "para", 0, null, InterpreterResult.Type.TEXT, "after");
       release.countDown();
 
       assertThrows(ExecutionException.class, () -> checkpoint.get(5, TimeUnit.SECONDS));
@@ -354,13 +351,13 @@ class ParagraphOutputDispatcherTest {
         anyString(), anyString(), anyInt(), isNull(), anyString());
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener, 1, 2)) {
       for (int i = 0; i < 5; i++) {
-        dispatcher.appendOutput(runs.get("large", "para"), 0, "x");
+        dispatcher.appendOutput("large", "para", 0, null, "x");
       }
-      Future<Void> largeDone = dispatcher.checkpointOutput(runs.get("large", "para"));
+      Future<Void> largeDone = dispatcher.checkpointOutput("large", "para");
       assertTrue(entered.await(5, TimeUnit.SECONDS));
       // Submit only after a large batch has been claimed, rather than ahead of its ready entry.
-      dispatcher.appendOutput(runs.get("small", "para"), 0, "small");
-      Future<Void> smallDone = dispatcher.checkpointOutput(runs.get("small", "para"));
+      dispatcher.appendOutput("small", "para", 0, null, "small");
+      Future<Void> smallDone = dispatcher.checkpointOutput("small", "para");
       release.countDown();
       smallDone.get(5, TimeUnit.SECONDS);
       largeDone.get(5, TimeUnit.SECONDS);
@@ -402,9 +399,9 @@ class ParagraphOutputDispatcherTest {
         final int id = producer;
         futures.add(producers.submit(() -> {
           for (int i = 0; i < 1000; i++) {
-            dispatcher.appendOutput(runs.get("note", "para"), 0, id + ":" + i + "\n");
+            dispatcher.appendOutput("note", "para", 0, null, id + ":" + i + "\n");
             if (i % 100 == 0) {
-              dispatcher.checkpointOutput(runs.get("note", "para")).get(5, TimeUnit.SECONDS);
+              dispatcher.checkpointOutput("note", "para").get(5, TimeUnit.SECONDS);
             }
           }
           return null;
@@ -413,7 +410,7 @@ class ParagraphOutputDispatcherTest {
       for (Future<?> future : futures) {
         future.get(10, TimeUnit.SECONDS);
       }
-      dispatcher.checkpointOutput(runs.get("note", "para")).get(5, TimeUnit.SECONDS);
+      dispatcher.checkpointOutput("note", "para").get(5, TimeUnit.SECONDS);
       assertEquals(1, maximum.get());
       assertEquals(4000, received.size());
       assertEquals(4000, new HashSet<>(received).size());
@@ -460,14 +457,14 @@ class ParagraphOutputDispatcherTest {
     }).when(listener).onParagraphOutputAppend("A", "para", 0, null, "later");
 
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener, 2)) {
-      Future<Void> first = dispatcher.checkpointOutput(runs.get("A", "para"));
+      Future<Void> first = dispatcher.checkpointOutput("A", "para");
       firstCheckpoint.set(first);
-      Future<Void> second = dispatcher.checkpointOutput(runs.get("B", "para"));
+      Future<Void> second = dispatcher.checkpointOutput("B", "para");
       assertTrue(entered.await(5, TimeUnit.SECONDS));
 
-      dispatcher.appendOutput(runs.get("A", "para"), 0, "later");
-      dispatcher.appendOutput(runs.get("C", "para"), 0, "unrelated");
-      Future<Void> third = dispatcher.checkpointOutput(runs.get("C", "para"));
+      dispatcher.appendOutput("A", "para", 0, null, "later");
+      dispatcher.appendOutput("C", "para", 0, null, "unrelated");
+      Future<Void> third = dispatcher.checkpointOutput("C", "para");
       dispatcher.flush();
 
       assertTrue(unrelatedOutput.await(5, TimeUnit.SECONDS));
@@ -549,15 +546,15 @@ class ParagraphOutputDispatcherTest {
     }).when(listener).onParagraphOutputAppend("C", "para", 0, null, "output");
 
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener, 2)) {
-      Future<Void> first = dispatcher.checkpointOutput(runs.get("A", "para"));
+      Future<Void> first = dispatcher.checkpointOutput("A", "para");
       assertTrue(saveStarted.await(5, TimeUnit.SECONDS));
-      Future<Void> second = dispatcher.checkpointOutput(runs.get("B", "para"));
+      Future<Void> second = dispatcher.checkpointOutput("B", "para");
       assertTrue(secondStarted.await(5, TimeUnit.SECONDS));
       await().atMost(Duration.ofSeconds(5)).until(() ->
           secondThread.get().getState() == Thread.State.BLOCKED
               && ManagementFactory.getThreadMXBean().getThreadInfo(secondThread.get().getId())
                   .getLockOwnerId() == savingThread.get().getId());
-      dispatcher.appendOutput(runs.get("C", "para"), 0, "output");
+      dispatcher.appendOutput("C", "para", 0, null, "output");
       dispatcher.flush();
       assertTrue(unrelatedOutput.await(5, TimeUnit.SECONDS));
       assertFalse(first.isDone());
@@ -583,8 +580,8 @@ class ParagraphOutputDispatcherTest {
       return null;
     }).when(listener).onParagraphOutputAppend("note", "para", 0, null, "after");
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener, 1)) {
-      Future<Void> checkpoint = dispatcher.checkpointOutput(runs.get("note", "para"));
-      dispatcher.appendOutput(runs.get("note", "para"), 0, "after");
+      Future<Void> checkpoint = dispatcher.checkpointOutput("note", "para");
+      dispatcher.appendOutput("note", "para", 0, null, "after");
       ExecutionException failure = assertThrows(ExecutionException.class,
           () -> checkpoint.get(5, TimeUnit.SECONDS));
       assertEquals("save failed", failure.getCause().getMessage());
@@ -611,12 +608,12 @@ class ParagraphOutputDispatcherTest {
       return null;
     }).when(listener).onParagraphOutputAppend("note", "para", 0, null, "after");
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener, 1)) {
-      dispatcher.appendOutput(runs.get("blocker", "para"), 0, "busy");
+      dispatcher.appendOutput("blocker", "para", 0, null, "busy");
       dispatcher.flush();
       assertTrue(entered.await(5, TimeUnit.SECONDS));
-      dispatcher.appendOutput(runs.get("note", "para"), 0, "before");
-      Future<Void> checkpoint = dispatcher.checkpointOutput(runs.get("note", "para"));
-      dispatcher.appendOutput(runs.get("note", "para"), 0, "after");
+      dispatcher.appendOutput("note", "para", 0, null, "before");
+      Future<Void> checkpoint = dispatcher.checkpointOutput("note", "para");
+      dispatcher.appendOutput("note", "para", 0, null, "after");
       dispatcher.flush();
       release.countDown();
       checkpoint.get(5, TimeUnit.SECONDS);
@@ -635,12 +632,12 @@ class ParagraphOutputDispatcherTest {
     RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener)) {
       for (int i = 0; i < 200; i++) {
-        dispatcher.appendOutput(runs.get("note" + i, "para"), 0, "data");
-        dispatcher.checkpointOutput(runs.get("note" + i, "para")).get(5, TimeUnit.SECONDS);
+        dispatcher.appendOutput("note" + i, "para", 0, null, "data");
+        dispatcher.checkpointOutput("note" + i, "para").get(5, TimeUnit.SECONDS);
       }
       await().atMost(Duration.ofSeconds(5)).until(() -> dispatcher.pendingNoteCount() == 0);
-      dispatcher.appendOutput(runs.get("note0", "para"), 0, "again");
-      dispatcher.checkpointOutput(runs.get("note0", "para")).get(5, TimeUnit.SECONDS);
+      dispatcher.appendOutput("note0", "para", 0, null, "again");
+      dispatcher.checkpointOutput("note0", "para").get(5, TimeUnit.SECONDS);
       verify(listener).onParagraphOutputAppend("note0", "para", 0, null, "data");
       verify(listener).onParagraphOutputAppend("note0", "para", 0, null, "again");
       await().atMost(Duration.ofSeconds(5)).until(() -> dispatcher.pendingNoteCount() == 0);
@@ -664,8 +661,8 @@ class ParagraphOutputDispatcherTest {
       return null;
     }).when(listener).onParagraphOutputAppend("note", "para", 0, null, "blocked");
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener, 1)) {
-      dispatcher.appendOutput(runs.get("note", "para"), 0, "blocked");
-      Future<Void> boundary = dispatcher.checkpointOutput(runs.get("note", "para"));
+      dispatcher.appendOutput("note", "para", 0, null, "blocked");
+      Future<Void> boundary = dispatcher.checkpointOutput("note", "para");
       assertTrue(entered.await(5, TimeUnit.SECONDS));
       dispatcher.close();
       assertStopped(boundary);
@@ -693,16 +690,16 @@ class ParagraphOutputDispatcherTest {
       return null;
     }).when(listener).checkpointOutput("A", "para");
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener, 1)) {
-      Future<Void> inFlight = dispatcher.checkpointOutput(runs.get("A", "para"));
+      Future<Void> inFlight = dispatcher.checkpointOutput("A", "para");
       assertTrue(entered.await(5, TimeUnit.SECONDS));
-      Future<Void> queued = dispatcher.checkpointOutput(runs.get("B", "para"));
+      Future<Void> queued = dispatcher.checkpointOutput("B", "para");
       dispatcher.close();
       assertStopped(inFlight);
       assertStopped(queued);
       assertEquals(0, dispatcher.pendingNoteCount());
       assertThrows(IllegalStateException.class, () ->
-          dispatcher.appendOutput(runs.get("A", "para"), 0, "late"));
-      assertThrows(IllegalStateException.class, () -> dispatcher.checkpointOutput(runs.get("A", "para")));
+          dispatcher.appendOutput("A", "para", 0, null, "late"));
+      assertThrows(IllegalStateException.class, () -> dispatcher.checkpointOutput("A", "para"));
       verify(listener, never()).checkpointOutput("B", "para");
     } finally {
       release.countDown();
@@ -724,11 +721,11 @@ class ParagraphOutputDispatcherTest {
       return null;
     }).when(listener).onParagraphOutputAppend("note", "first", 0, null, "a");
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener, 1)) {
-      dispatcher.appendOutput(runs.get("note", "first"), 0, "a");
-      dispatcher.appendOutput(runs.get("note", "second"), 0, "b");
+      dispatcher.appendOutput("note", "first", 0, null, "a");
+      dispatcher.appendOutput("note", "second", 0, null, "b");
       Future<Void> boundary = null;
       if (withBoundary) {
-        boundary = dispatcher.checkpointOutput(runs.get("note", "para"));
+        boundary = dispatcher.checkpointOutput("note", "para");
       } else {
         dispatcher.flush();
       }
@@ -769,11 +766,11 @@ class ParagraphOutputDispatcherTest {
     ExecutorService callers = Executors.newFixedThreadPool(4);
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener, 1)) {
       List<Future<Void>> boundaries = new ArrayList<>();
-      boundaries.add(dispatcher.checkpointOutput(runs.get("note", "running")));
+      boundaries.add(dispatcher.checkpointOutput("note", "running"));
       assertTrue(entered.await(5, TimeUnit.SECONDS));
       for (int i = 0; i < 20; i++) {
-        boundaries.add(dispatcher.checkpointOutput(runs.get("note", "queued" + i)));
-        boundaries.add(dispatcher.checkpointOutput(runs.get("other", "queued" + i)));
+        boundaries.add(dispatcher.checkpointOutput("note", "queued" + i));
+        boundaries.add(dispatcher.checkpointOutput("other", "queued" + i));
       }
       CountDownLatch waiting = new CountDownLatch(4);
       List<Future<?>> waiters = new ArrayList<>();
@@ -795,7 +792,7 @@ class ParagraphOutputDispatcherTest {
       }
       assertEquals(1, release.getCount(), "Callback must still be blocked after waiters exit");
       assertThrows(IllegalStateException.class,
-          () -> dispatcher.appendOutput(runs.get("other", "para"), 0, "late"));
+          () -> dispatcher.appendOutput("other", "para", 0, null, "late"));
       verify(listener, never()).checkpointOutput("note", "queued0");
       verify(listener, never()).checkpointOutput("other", "queued0");
       release.countDown();
@@ -818,8 +815,8 @@ class ParagraphOutputDispatcherTest {
       return null;
     }).when(listener).onParagraphOutputAppend("note", "para", 0, null, "before");
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener, 1)) {
-      dispatcher.appendOutput(runs.get("note", "para"), 0, "before");
-      Future<Void> boundary = dispatcher.checkpointOutput(runs.get("note", "para"));
+      dispatcher.appendOutput("note", "para", 0, null, "before");
+      Future<Void> boundary = dispatcher.checkpointOutput("note", "para");
       assertTrue(entered.await(5, TimeUnit.SECONDS));
       assertFalse(boundary.cancel(true));
       assertFalse(boundary.isCancelled());
@@ -842,12 +839,12 @@ class ParagraphOutputDispatcherTest {
       return null;
     }).when(listener).onParagraphOutputAppend("note", "para", 0, null, "old");
     try (ParagraphOutputDispatcher dispatcher = new ParagraphOutputDispatcher(listener, 1)) {
-      dispatcher.appendOutput(runs.get("note", "para"), 0, "old");
+      dispatcher.appendOutput("note", "para", 0, null, "old");
       dispatcher.flush();
       assertTrue(entered.await(5, TimeUnit.SECONDS));
       List<InterpreterResultMessage> replacements = new ArrayList<>();
       replacements.add(new InterpreterResultMessage(InterpreterResult.Type.TEXT, "new"));
-      Future<Void> updated = dispatcher.updateAllOutput(runs.get("note", "para"), replacements);
+      Future<Void> updated = dispatcher.updateAllOutput("note", "para", null, replacements);
       replacements.clear();
       release.countDown();
       updated.get(5, TimeUnit.SECONDS);

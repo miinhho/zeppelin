@@ -37,7 +37,6 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
-import org.apache.zeppelin.interpreter.InterpreterProcessRegistry.Execution;
 import org.apache.zeppelin.interpreter.InterpreterResult;
 import org.apache.zeppelin.interpreter.InterpreterResultMessage;
 
@@ -112,53 +111,51 @@ public class ParagraphOutputDispatcher implements AutoCloseable {
     }
   }
 
-  public void appendOutput(Execution execution, int index, String output) {
-    enqueue(execution.getNoteId(), OutputEvent.append(
-        new AppendOutputBuffer(execution, index, output)), false);
+  public void appendOutput(String noteId, String paragraphId, int index, String executionOwner,
+                           String output) {
+    enqueue(noteId, OutputEvent.append(
+        new AppendOutputBuffer(noteId, paragraphId, index, executionOwner, output)), false);
   }
 
-  public Future<Void> updateOutput(Execution execution, int index, InterpreterResult.Type type,
+  public Future<Void> updateOutput(String noteId, String paragraphId, int index,
+                                   String executionOwner, InterpreterResult.Type type,
                                    String output) {
-    return enqueueBoundary(execution.getNoteId(),
-        () -> deliverUpdate(execution, index, type, output));
+    return enqueueBoundary(noteId,
+        () -> deliverUpdate(noteId, paragraphId, index, executionOwner, type, output));
   }
 
-  public Future<Void> updateAllOutput(Execution execution, List<InterpreterResultMessage> messages) {
+  public Future<Void> updateAllOutput(String noteId, String paragraphId, String executionOwner,
+                                      List<InterpreterResultMessage> messages) {
     // The caller may change its list before this queued operation gets a worker.
     List<InterpreterResultMessage> replacements = new ArrayList<>(messages);
-    return enqueueBoundary(execution.getNoteId(), () -> {
+    return enqueueBoundary(noteId, () -> {
       // Clear and replacements must stay together; later appends belong to the replaced output.
       try {
-        execution.requireCurrent();
-        listener.onParagraphOutputClear(execution.getNoteId(), execution.getParagraphId(),
-            execution.getExecutionOwner());
+        listener.onParagraphOutputClear(noteId, paragraphId, executionOwner);
       } finally {
         Thread.interrupted();
       }
       for (int i = 0; i < replacements.size(); i++) {
         InterpreterResultMessage message = replacements.get(i);
-        deliverUpdate(execution, i, message.getType(), message.getData());
+        deliverUpdate(noteId, paragraphId, i, executionOwner, message.getType(), message.getData());
       }
     });
   }
 
-  private void deliverUpdate(Execution execution, int index, InterpreterResult.Type type,
-                             String output) {
+  private void deliverUpdate(String noteId, String paragraphId, int index, String executionOwner,
+                             InterpreterResult.Type type, String output) {
     try {
-      execution.requireCurrent();
-      listener.onParagraphOutputUpdated(execution.getNoteId(), execution.getParagraphId(), index,
-          execution.getExecutionOwner(), type, output);
+      listener.onParagraphOutputUpdated(noteId, paragraphId, index, executionOwner, type, output);
     } finally {
       // The dispatcher stops workers via close(), not via interrupts left by a listener.
       Thread.interrupted();
     }
   }
 
-  public Future<Void> checkpointOutput(Execution execution) {
-    return enqueueCheckpoint(execution.getNoteId(), () -> {
+  public Future<Void> checkpointOutput(String noteId, String paragraphId) {
+    return enqueueCheckpoint(noteId, () -> {
       try {
-        execution.requireCurrent();
-        listener.checkpointOutput(execution.getNoteId(), execution.getParagraphId());
+        listener.checkpointOutput(noteId, paragraphId);
       } finally {
         Thread.interrupted();
       }

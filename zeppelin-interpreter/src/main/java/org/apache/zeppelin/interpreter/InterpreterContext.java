@@ -20,18 +20,19 @@ package org.apache.zeppelin.interpreter;
 import org.apache.zeppelin.display.AngularObjectRegistry;
 import org.apache.zeppelin.display.GUI;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
-import org.apache.zeppelin.interpreter.thrift.ExecutionIdentity;
 import org.apache.zeppelin.resource.ResourcePool;
 import org.apache.zeppelin.user.AuthenticationInfo;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Interpreter context
  */
 public class InterpreterContext {
   private static final ThreadLocal<InterpreterContext> threadIC = new ThreadLocal<>();
+  private static final ConcurrentHashMap<Thread, InterpreterContext> allContexts = new ConcurrentHashMap<>();
 
   public InterpreterOutput out;
 
@@ -41,23 +42,23 @@ public class InterpreterContext {
 
   public static void set(InterpreterContext ic) {
     threadIC.set(ic);
+    allContexts.put(Thread.currentThread(), ic);
   }
 
   public static void remove() {
     threadIC.remove();
+    allContexts.remove(Thread.currentThread());
+  }
+
+  public static ConcurrentHashMap<Thread, InterpreterContext> getAllContexts() {
+    return allContexts;
   }
 
   private String noteId;
-  private boolean personalized;
-
-  public boolean isPersonalized() {
-    return personalized;
-  }
   private String noteName;
   private String replName;
   private String paragraphTitle;
   private String paragraphId;
-  private String executionId;
   private String paragraphText;
   private AuthenticationInfo authenticationInfo;
   private Map<String, Object> config = new HashMap<>();
@@ -80,11 +81,6 @@ public class InterpreterContext {
       context = new InterpreterContext();
     }
 
-    public Builder setPersonalized(boolean personalized) {
-      context.personalized = personalized;
-      return this;
-    }
-
     public Builder setNoteId(String noteId) {
       context.noteId = noteId;
       return this;
@@ -92,11 +88,6 @@ public class InterpreterContext {
 
     public Builder setNoteName(String noteName) {
       context.noteName = noteName;
-      return this;
-    }
-
-    public Builder setExecutionId(String executionId) {
-      context.executionId = executionId;
       return this;
     }
 
@@ -201,14 +192,6 @@ public class InterpreterContext {
 
   public String getReplName() {
     return replName;
-  }
-
-  public String getExecutionId() {
-    return executionId;
-  }
-
-  public ExecutionIdentity getExecutionIdentity() {
-    return new ExecutionIdentity(noteId, paragraphId, executionId);
   }
 
   public String getParagraphId() {

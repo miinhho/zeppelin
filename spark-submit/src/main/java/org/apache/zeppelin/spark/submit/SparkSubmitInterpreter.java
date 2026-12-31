@@ -188,7 +188,7 @@ public class SparkSubmitInterpreter extends ShellInterpreter {
         infos.put("tooltip", "View in Spark web UI");
         infos.put("noteId", context.getNoteId());
         infos.put("paraId", context.getParagraphId());
-        context.getIntpEventClient().onParaInfosReceived(context.getExecutionIdentity(), infos);
+        context.getIntpEventClient().onParaInfosReceived(infos);
 
         // extract yarn appId
         int lastIndexOfSlash = sparkUI.lastIndexOf("/");
