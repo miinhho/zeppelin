@@ -28,6 +28,7 @@ import org.slf4j.LoggerFactory;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -73,7 +74,19 @@ public class RemoteScheduler extends AbstractScheduler {
   @Override
   public void runJobInScheduler(Job<?> job) {
     JobRunner jobRunner = new JobRunner(job);
-    executor.execute(jobRunner);
+    try {
+      executor.execute(jobRunner);
+    } catch (RejectedExecutionException e) {
+      // stop() can shut down the pool after dequeue, leaving no worker to finish the job.
+      synchronized (job) {
+        jobs.remove(job.getId(), job);
+        job.aborted = false;
+        if (job.getStatus() == Status.PENDING) {
+          job.setStatus(Status.ABORT);
+        }
+      }
+      return;
+    }
     try {
       jobRunner.submitted.await();
     } catch (InterruptedException e) {

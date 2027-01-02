@@ -120,10 +120,31 @@ class RemoteSchedulerTest extends AbstractInterpreterTest {
   }
 
   @Test
-  void blockedRunningListenerDoesNotDelayTheNextSubmission() throws Exception {
+  void shutdownAfterDequeueAbortsRejectedJob() {
+    RemoteScheduler scheduler = new RemoteScheduler(note1Id, mock(RemoteInterpreter.class));
+    TestJob job = new TestJob("rejected", () -> "unexpected");
+    scheduler.submit(job);
+
+    // Stop between AbstractScheduler's dequeue and the worker handoff.
+    Job<?> dequeued = scheduler.queue.remove();
+    scheduler.stop();
+    scheduler.runJobInScheduler(dequeued);
+
+    assertEquals(Status.ABORT, job.getStatus());
+    assertNull(job.getDateStarted());
+    assertNull(scheduler.getJob(job.getId()));
+  }
+
+  @Test
+  void nextSubmissionWaitsForRemoteRunningButNotItsListener() throws Exception {
     RemoteInterpreter interpreter = mock(RemoteInterpreter.class);
     when(interpreter.isOpened()).thenReturn(true);
-    when(interpreter.getStatus("first")).thenReturn(Status.RUNNING.name());
+    CountDownLatch pending = new CountDownLatch(1);
+    CountDownLatch allowRunning = new CountDownLatch(1);
+    when(interpreter.getStatus("first")).thenAnswer(call -> {
+      pending.countDown();
+      return allowRunning.getCount() == 0 ? Status.RUNNING.name() : Status.PENDING.name();
+    });
     when(interpreter.getStatus("second")).thenReturn(Status.UNKNOWN.name());
     when(interpreter.getProperty(ConfVars.ZEPPELIN_INTERPRETER_CONNECTION_POOL_SIZE.getVarName()))
         .thenReturn("2");
@@ -144,11 +165,14 @@ class RemoteSchedulerTest extends AbstractInterpreterTest {
     first.setListener(listener);
     try {
       scheduler.submit(first);
-      assertTrue(listenerEntered.await(5, TimeUnit.SECONDS));
+      assertTrue(pending.await(5, TimeUnit.SECONDS));
       scheduler.submit(new TestJob("second", () -> {
         secondStarted.countDown();
         return "second";
       }));
+      assertFalse(secondStarted.await(500, TimeUnit.MILLISECONDS));
+      allowRunning.countDown();
+      assertTrue(listenerEntered.await(5, TimeUnit.SECONDS));
       assertTrue(secondStarted.await(5, TimeUnit.SECONDS));
     } finally {
       release.countDown();
